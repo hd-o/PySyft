@@ -176,10 +176,13 @@ SyftBox/
 # Claude Code settings and shared skills link.
 .claude/*
 !.claude/settings.json
-!.claude/skills
+!.claude/skills/syft-pr-review/
+!.claude/skills/syft-pr-quickfix/
+!.claude/skills/syft-pr-quickfix-iterate/
+!.claude/skills/open-pr/
 
 # Skills are private by default. Share a skill by adding an exception below.
-.agents/skills/*
+.agents/*
 !.agents/skills/syft-pr-review/
 !.agents/skills/syft-pr-quickfix/
 !.agents/skills/syft-pr-quickfix-iterate/
