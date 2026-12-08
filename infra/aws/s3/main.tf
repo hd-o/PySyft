@@ -1,8 +1,17 @@
+data "aws_caller_identity" "enclave_account" {
+  count = var.ecs_task_handle == null ? 0 : 1
+}
+
+data "aws_region" "enclave_region" {
+  count = var.ecs_task_handle == null ? 0 : 1
+}
+
 locals {
-  handles = { for handle in keys(var.participants) : handle => replace(urlencode(handle), "%40", "@") }
+  members = var.ecs_task_handle == null ? var.participants : merge(var.participants, { (var.ecs_task_handle) = "ecs-tasks.amazonaws.com" })
+  handles = { for handle in keys(local.members) : handle => replace(urlencode(handle), "%40", "@") }
   # One permission per direction, regardless of who initiates the request.
   peers = {
-    for handle in keys(var.participants) : handle => toset(flatten([
+    for handle in keys(local.members) : handle => toset(flatten([
       for pair in var.pairs : [for peer in pair : peer if peer != handle && contains(pair, handle)]
     ]))
   }
@@ -24,9 +33,13 @@ resource "aws_s3_bucket" "collaboration" {
   force_destroy = var.force_destroy
   lifecycle {
     precondition {
+      condition     = var.ecs_task_handle == null ? true : !contains(keys(var.participants), var.ecs_task_handle)
+      error_message = "The ECS task handle must be distinct from every participant handle."
+    }
+    precondition {
       condition = alltrue([
         for pair in var.pairs : length(toset(pair)) == 2 &&
-        alltrue([for handle in pair : contains(keys(var.participants), handle)])
+        alltrue([for handle in pair : contains(keys(local.members), handle)])
       ])
       error_message = "Both handles in every pair must be distinct enrolled participants."
     }
@@ -57,20 +70,25 @@ resource "aws_s3_bucket_policy" "transport" {
 }
 
 resource "aws_iam_role" "member" {
-  for_each    = var.participants
+  for_each    = local.members
   name_prefix = "syft-s3-member-"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
+    Statement = [merge({
       Effect    = "Allow"
-      Principal = { AWS = each.value }
       Action    = "sts:AssumeRole"
-    }]
+      Principal = { (each.key == var.ecs_task_handle ? "Service" : "AWS") = each.value }
+      }, each.key == var.ecs_task_handle ? {
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.enclave_account[0].account_id }
+        ArnLike      = { "aws:SourceArn" = "arn:aws:ecs:${data.aws_region.enclave_region[0].region}:${data.aws_caller_identity.enclave_account[0].account_id}:*" }
+      }
+    } : {})]
   })
 }
 
 resource "aws_iam_role_policy" "member" {
-  for_each = var.participants
+  for_each = local.members
   name     = "collaboration"
   role     = aws_iam_role.member[each.key].id
   policy = jsonencode({

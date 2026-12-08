@@ -26,3 +26,13 @@ variable "force_destroy" {
   default     = false
   description = "Empty the bucket on teardown. Enable only for a disposable collaboration."
 }
+
+variable "ecs_task_handle" {
+  type        = string
+  description = "Optional additional enclave handle whose scoped member role is assumed directly by ECS tasks."
+  default     = null
+  validation {
+    condition     = var.ecs_task_handle == null ? true : can(regex("^[a-z0-9._+-]+@[a-z0-9.-]+$", var.ecs_task_handle))
+    error_message = "The ECS task handle must be a lowercase email address."
+  }
+}

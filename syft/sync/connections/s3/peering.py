@@ -14,8 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from syft.sync.connections.protocols import PeeringConnection
 from syft.sync.connections.s3.config import S3Roster
+from syft.sync.connections.s3.nitro import NitroPeerKeys, boot_key_digest
 from syft.sync.connections.s3.storage import S3Conflict, S3Storage
 from syft.sync.connections.s3.trusted_decisions import TrustedDecisions
+from syft.sync.peers.exceptions import SyftPeerNotReadyError
 from syft.sync.peers.peer import PeerState
 from syft.sync.peers.peer_store import PeerStore
 from syft.sync.version.peer_info import PeerInfo
@@ -121,29 +123,81 @@ class S3PeeringConnection(PeeringConnection):
         self.revoked_with_grants: set[str] = set()
         self.deleted_datasites: set[str] = set()
         self.email = storage.email
-        self._check_key(self.email, peer_store.get_public_bundle())
+        own_bundle = peer_store.get_public_bundle()
+        own_pin = hashlib.sha256(
+            bytes(peer_store.public_key.identity_key_bytes)
+        ).hexdigest()
         self.decisions = TrustedDecisions(
-            roster_path,
-            storage.bucket,
-            self.email,
-            self.members[self.email].key_fingerprint,
+            roster_path, storage.bucket, self.email, own_pin
         )
+        own_boot = (
+            boot_key_digest(own_bundle)
+            if self.members[self.email].nitro_policy_sha256
+            else None
+        )
+        policies = {
+            m.id: m.nitro_policy_sha256
+            for m in self.members.values()
+            if m.id != self.email and m.nitro_policy_sha256
+        }
+        self.nitro = (
+            NitroPeerKeys(
+                self.decisions.path, policies, own_boot, self._check_enrollment
+            )
+            if policies or own_boot
+            else None
+        )
+        storage.nitro = self.nitro
+        if self.nitro:
+            storage.client.meta.events.register(
+                "before-send.s3.PutObject", self.nitro.before_put_attempt
+            )
+            peer_store.use_publication_guard(self.nitro.publishing_to)
+        self._check_key(self.email, own_bundle)
         peer_store.use_authenticated_bundles(self.verified_bundle)
+
+    def begin_nitro_attestation(self, peer: str) -> bytes:
+        """Start an independent challenge against this endpoint's locally pinned policy."""
+        self._check_enrollment(peer)
+        if self.nitro is None or peer not in self.nitro.policies:
+            raise ValueError(f"No trusted Nitro policy for {peer}")
+        return self.nitro.begin(peer)
+
+    def accept_nitro_attestation(
+        self,
+        peer: str,
+        challenge: bytes,
+        bundle: dict,
+        policy_sha256: str,
+        expires_at: float,
+    ) -> None:
+        """Install verified evidence only for the outstanding owner challenge."""
+        self._check_enrollment(peer)
+        if self.nitro is None or peer not in self.nitro.policies:
+            raise ValueError(f"No trusted Nitro policy for {peer}")
+        self.nitro.accept(peer, challenge, bundle, policy_sha256, expires_at)
+
+    def _fingerprint(self, email: str) -> str:
+        member = self.members[email]
+        if member.key_fingerprint:
+            return member.key_fingerprint
+        return self.nitro.own_boot if email == self.email else self.nitro.boot(email)
 
     def _check_key(self, email: str, bundle: dict) -> bytes:
         identity = syc.SyftPublicKeyBundle.from_did_document(bundle).identity_key_bytes
-        fingerprint = hashlib.sha256(bytes(identity)).hexdigest()
-        if (
-            bundle.get("identity") != email
-            or fingerprint != self.members[email].key_fingerprint
-        ):
+        fingerprint = (
+            boot_key_digest(bundle)
+            if self.members[email].nitro_policy_sha256
+            else hashlib.sha256(bytes(identity)).hexdigest()
+        )
+        if bundle.get("identity") != email or fingerprint != self._fingerprint(email):
             raise ValueError(f"Syft identity key does not match enrollment for {email}")
         return bytes(identity)
 
     def whoami(self) -> str:
         return self.email
 
-    def _session_key(self, peer: str) -> str:
+    def _check_enrollment(self, peer: str) -> None:
         current = S3Roster.model_validate_json(
             self.roster_path.read_bytes()
         ).aws_members
@@ -154,7 +208,15 @@ class S3PeeringConnection(PeeringConnection):
             raise ValueError("Local S3 enrollment changed; log in again before peering")
         if peer not in self.storage.peers:
             raise ValueError(f"No enrolled peer {peer}")
-        return self.storage.member("owner", "registry", peer)
+
+    def _decision_id(self, peer: str) -> str:
+        if self.nitro and peer in self.nitro.policies:
+            return f"{peer}/{self.nitro.boot(peer)}"
+        return peer
+
+    def _session_key(self, peer: str) -> str:
+        self._check_enrollment(peer)
+        return self.storage.member("owner", "registry", self._decision_id(peer))
 
     def _published_decision(self, peer: str) -> PeerRecord | None:
         data = self.storage.get_optional(
@@ -174,7 +236,7 @@ class S3PeeringConnection(PeeringConnection):
             bucket=self.storage.bucket,
             owner=self.email,
             peer=peer,
-            peer_fingerprint=self.members[peer].key_fingerprint,
+            peer_fingerprint=self._fingerprint(peer),
             outgoing=published,
         )
         if remote:
@@ -222,7 +284,7 @@ class S3PeeringConnection(PeeringConnection):
         """Read the trusted decision and reconcile it with the signed S3 copies."""
         remote = self.storage.get_version(self._session_key(peer))
         published = self._published_decision(peer)
-        trusted = self.decisions.read(peer)
+        trusted = self.decisions.read(self._decision_id(peer))
         etag = remote[1] if remote else None
         if trusted is None:
             return self._unapproved_session(peer, published, remote), etag
@@ -247,7 +309,7 @@ class S3PeeringConnection(PeeringConnection):
         ):
             return session.without_current_proof(), etag
         etag = self._restore_mirror(session, encrypted, remote)
-        fingerprint = self.members[peer].key_fingerprint
+        fingerprint = self._fingerprint(peer)
         if session.peer_fingerprint != fingerprint:
             etag = self._retire_key(session, fingerprint, etag)
         return session, etag
@@ -267,7 +329,7 @@ class S3PeeringConnection(PeeringConnection):
     def _save(self, session: PeerSession, etag: str | None) -> str:
         encrypted = self.peer_store.encrypt_for_self(session.model_dump_json().encode())
         session._local_generation = self.decisions.save(
-            session.peer, session._local_generation, encrypted
+            self._decision_id(session.peer), session._local_generation, encrypted
         )
         return self.storage.put(
             self._session_key(session.peer),
@@ -374,6 +436,8 @@ class S3PeeringConnection(PeeringConnection):
                 session.state = PeerState.ACCEPTED
 
     def _refresh(self, peer: str) -> tuple[PeerSession, str | None]:
+        if self.nitro and peer in self.nitro.policies:
+            self._publish_nitro_revocations(peer)
         session, etag = self._session(peer)
         if session.pending_publication:
             etag = self._publish(session, etag)
@@ -400,6 +464,8 @@ class S3PeeringConnection(PeeringConnection):
             previous_request = session.request
             self._receive(session, record)
             if was_approved and session.state != PeerState.ACCEPTED:
+                if self.nitro and peer in self.nitro.policies:
+                    self.nitro.invalidate_collection_grants(peer)
                 self._withdraw_collections(peer, previous_request)
                 session.cleanup_pending = True
             session.received_revision = record.revision
@@ -465,10 +531,30 @@ class S3PeeringConnection(PeeringConnection):
         self._decide(peer, "approve")
 
     def reject_request(self, peer: str) -> None:
+        if self.nitro and peer in self.nitro.policies:
+            self.nitro.cancel_peer_shares(peer)
         self._decide(peer, "reject")
 
     def revoke_peer(self, peer: str) -> None:
+        if self.nitro and peer in self.nitro.policies:
+            self.nitro.revoke(peer)
+            self._publish_nitro_revocations(peer)
+            return
         self._decide(peer, "revoke")
+
+    def _publish_nitro_revocations(self, peer: str) -> None:
+        for boot in self.nitro.pending_revocations(peer):
+            with self.nitro.revoking(peer, boot):
+                session, etag = self._session(peer, withdrawing=True)
+                if session.state != PeerState.REJECTED:
+                    self._withdraw_collections(peer, session.request)
+                    self._outgoing(session, "revoke")
+                    session.state = PeerState.REJECTED
+                    session.peer_bundle = None
+                    session.cleanup_pending = True
+                    etag = self._save(session, etag)
+                if session.pending_publication:
+                    self._publish(session, etag)
 
     def _withdraw_collections(self, peer: str, request: str) -> None:
         if self.withdraw_collection_grants is not None and request:
@@ -495,7 +581,10 @@ class S3PeeringConnection(PeeringConnection):
         self.revoked_with_grants.clear()
         self.deleted_datasites.clear()
         for peer in self.storage.peers:
-            session, etag = self._refresh(peer)
+            try:
+                session, etag = self._refresh(peer)
+            except SyftPeerNotReadyError:
+                continue
             if session.cleanup_pending:
                 self.revoked_with_grants.add(peer)
             if session.delete_mirror:
@@ -511,7 +600,10 @@ class S3PeeringConnection(PeeringConnection):
         """Sign each approved peer's closure before deleting the participant's state."""
         notices = {}
         for peer in self.storage.peers:
-            session, etag = self._refresh(peer)
+            try:
+                session, etag = self._refresh(peer)
+            except SyftPeerNotReadyError:
+                continue
             if session.state == PeerState.ACCEPTED:
                 self._withdraw_collections(peer, session.request)
                 self._outgoing(session, "close")
@@ -532,6 +624,8 @@ class S3PeeringConnection(PeeringConnection):
                 if self.storage.get(key) != notice:
                     raise
         self.decisions.forget()
+        if self.nitro:
+            self.nitro.forget()
 
     def mark_mirror_deleted(self, peer: str) -> None:
         session, etag = self._session(peer)
@@ -600,7 +694,10 @@ class S3PeeringConnection(PeeringConnection):
                 if_absent=previous is None,
             )
         for peer in self.storage.peers:
-            session, _ = self._session(peer)
+            try:
+                session, _ = self._session(peer)
+            except SyftPeerNotReadyError:
+                continue
             if session.state != PeerState.REJECTED:
                 self.grant_peer_info_read(peer, peer_info)
 

@@ -117,7 +117,11 @@ def _approvals(
         if hash_marker.exists()
         else submission_hash(job.job_submission_path)
     )
-    approvals = submission_approvals(job.job_review_path, ran, client.data_owners)
+    approvals = submission_approvals(
+        client._approval_dir(job.job_review_path, job.datasite_owner_email),
+        ran,
+        client.data_owners,
+    )
     return {a.party: a.approved_at for a in approvals}
 
 

@@ -67,6 +67,7 @@ from syft.sync.connections.s3.config import (
     S3ConnectionConfig,
 )
 from syft.sync.connections.s3.factory import s3_connections
+from syft.sync.connections.s3.nitro import RESET_DELIVERY_VIEW, NitroPeerKeys
 from syft.sync.connections.config import ConnectionRouterConfig
 from syft.sync.platforms.gdrive_files_platform import GdriveFilesPlatform
 from syft.sync.connections.protocols import Connections
@@ -269,6 +270,7 @@ class SyftboxManagerConfig(BaseModel):
         force_ignore_peer_version: bool = False,
         collection_specs: list["CollectionSyncSpec"] | None = None,
         storage: S3ConnectionConfig | None = None,
+        workspace_root: Path | None = None,
     ):
         if not has_ds_role and not has_do_role:
             raise ValueError("At least one of has_ds_role or has_do_role must be True")
@@ -281,6 +283,8 @@ class SyftboxManagerConfig(BaseModel):
 
         email = lowercase_email(email)
         syftbox_folder = get_jupyter_default_syftbox_folder(email)
+        if workspace_root is not None:
+            syftbox_folder = workspace_root / syftbox_folder.name
         if storage is not None:
             if encryption is False:
                 raise ValueError("Application encryption is required for S3 storage")
@@ -1231,6 +1235,12 @@ class SyftboxManager(BaseModelCallbackMixin):
                 for peer in self.peer_manager.approved_peers:
                     if peer.email not in previously_approved:
                         self._post_approve_peer_do(peer.email)
+                    if (
+                        peering.nitro
+                        and peer.email in peering.nitro.policies
+                        and peering.nitro.reset_stage(peer.email)
+                    ):
+                        self._restore_nitro_peer(peer.email, peering.nitro)
         else:
             cast(PeerManager, self.peer_manager).load_peers(
                 force_download=force_download
@@ -1238,6 +1248,20 @@ class SyftboxManager(BaseModelCallbackMixin):
         if self.has_ds_role:
             self._init_new_watcher_peer_states()
         self._emit_peers_loaded()
+
+    def _restore_nitro_peer(self, peer: str, keys: NitroPeerKeys) -> None:
+        """Retry the replacement's delivery view and collection grants after peering."""
+        with keys.publishing_to(peer):
+            boot = keys.boot(peer)
+            if keys.reset_stage(peer) == RESET_DELIVERY_VIEW:
+                self.datasite_owner_syncer.event_cache.delivery_tracker.reset(peer)
+                keys.mark_view_reset(peer, boot)
+            restorers = self.callbacks.get("restore_nitro_collections", ())
+            for restore in restorers:
+                # Propagate failures so a partial restore is retried next sync.
+                restore(peer)
+        if restorers:
+            keys.finish_reset(peer, boot)
 
     def _init_new_watcher_peer_states(self) -> None:
         """Set up the watcher state of each syncable peer that has none yet,

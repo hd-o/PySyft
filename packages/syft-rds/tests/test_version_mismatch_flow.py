@@ -439,6 +439,7 @@ def _client_stub(email: str = "someone@test.org"):
 
     client = MagicMock()
     client.email = email
+    client.peer_manager.authenticated_peering = None
     client._connection_router.get_authenticated_email.return_value = email
     return client
 

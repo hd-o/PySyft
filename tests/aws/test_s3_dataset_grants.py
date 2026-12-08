@@ -1,6 +1,8 @@
 """Exercise an interrupted grant and a later peer using the public RDS client."""
 
 import json
+import time
+import sqlite3
 
 import pytest
 
@@ -11,6 +13,135 @@ from tests.aws.test_s3_collaboration import (
     listed_objects,
     simulated_collaboration,
 )
+from tests.aws.test_nitro_job import (
+    GUEST,
+    OWNERS,
+    POLICY,
+    PROFILES,
+    enrolled_clients,
+    pair,
+)
+from syft.sync.connections.s3.config import S3ConnectionConfig
+from syft.sync.connections.s3.nitro import NitroPeerKeys
+from syft_enclaves import SyftEnclaveClient
+from syft_rds.config import MOCK_DATASET_SPEC
+
+
+def test_legacy_explicit_grants_require_owner_renewal(tmp_path):
+    path = tmp_path / "enrollment.sqlite3"
+    old = NitroPeerKeys(path, {GUEST: POLICY}, None, lambda peer: None)
+    old.begin(GUEST)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE nitro_regrants")
+        db.execute("DROP TABLE nitro_grant_epochs")
+        db.execute("PRAGMA user_version = 1")
+    migrated = NitroPeerKeys(path, {GUEST: POLICY}, None, lambda peer: None)
+    assert not migrated.may_restore_explicit_grant(GUEST, "old")
+    migrated.record_collection_grant(GUEST, "renewed", migrated.grant_epoch(GUEST))
+    assert migrated.may_restore_explicit_grant(GUEST, "renewed")
+    assert not migrated.may_restore_explicit_grant(GUEST, "old")
+
+
+def test_replacement_restores_only_current_mock_grants(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRE_SYNC", "false")
+    monkeypatch.setattr(
+        "syft.sync.syftbox_manager.get_jupyter_default_syftbox_folder",
+        lambda email: tmp_path / f"SyftBox-{email}",
+    )
+    with simulated_collaboration(tmp_path, monkeypatch, PROFILES) as (
+        bucket,
+        region,
+        roles,
+        operator,
+    ):
+        guest, owner, _, _ = enrolled_clients(tmp_path, bucket, region, roles)
+        catalog = owner._rds.sync_engine._connection_router.connections.collections_con
+        peering = owner._rds.peer_manager.authenticated_peering
+        workspace = owner._rds.syftbox_folder / owner.email
+        mock, private = tmp_path / "mock.txt", tmp_path / "private.txt"
+        mock.write_text("shared preview")
+        private.write_text("owner-only payload")
+        for tag, readers in [
+            ("explicit", [GUEST]),
+            ("wildcard", "any"),
+            ("partial", [GUEST]),
+            ("modified", [GUEST]),
+            ("local", []),
+        ]:
+            owner.create_dataset(tag, mock, private, users=readers)
+        # Even a signed remote "any" marker cannot widen today's local rules.
+        local = owner._rds._mock_collections_for("local")[0]
+        owner._rds.sync_engine.tag_collection_as_any(
+            MOCK_DATASET_SPEC.wire_prefix(local.variant), "local", local.content_hash
+        )
+        owner.datasets.get("modified").mock_files[0].write_text("unpublished revision")
+        dataset = owner.datasets.get("partial")
+        # A specific file rule takes precedence over the directory-wide grant.
+        perms = owner._rds.sync_engine.datasite_owner_syncer.perm_context
+        perms.open((dataset.mock_files[0]).relative_to(workspace)).grant_read_access(
+            OWNERS[1]
+        )
+        assert not perms.can_read(
+            str(dataset.mock_files[0].relative_to(workspace)), GUEST
+        )
+        storage = S3ConnectionConfig(
+            roster_path=tmp_path / "roster.json",
+            bucket=bucket,
+            region=region,
+            profile=PROFILES[GUEST],
+        )
+
+        def replacement():
+            new_guest = SyftEnclaveClient.for_enclave(
+                GUEST, data_owners=list(OWNERS), storage=storage
+            )
+            bundle = new_guest._rds.peer_manager.peer_store.get_public_bundle()
+            peering.accept_nitro_attestation(
+                GUEST,
+                peering.begin_nitro_attestation(GUEST),
+                bundle,
+                POLICY,
+                time.time() + 300,
+            )
+            return new_guest
+
+        guest = replacement()
+        put = catalog._storage.put
+
+        def interrupt_grant(key, data, **kwargs):
+            if (
+                key.endswith("/collections/grants")
+                and len(json.loads(data)["manifests"]) > 1
+            ):
+                raise OSError("grant upload interrupted")
+            return put(key, data, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(catalog._storage, "put", interrupt_grant)
+            with pytest.raises(OSError, match="interrupted"):
+                pair(owner, guest)
+        assert peering.nitro.reset_stage(GUEST)
+        assert (
+            len(list(catalog._grants.paths(catalog._pair_root(owner.email, GUEST))))
+            == 1
+        )
+        owner.load_peers()
+        guest.load_peers()
+        guest.sync()
+        assert not peering.nitro.reset_stage(GUEST)
+        assert {d.name for d in guest.datasets.get_all()} == {"explicit", "wildcard"}
+        assert not list(guest._rds.syftbox_folder.rglob("private.txt"))
+
+        owner._rds.revoke_peer(GUEST)
+        guest = replacement()
+        pair(owner, guest)
+        guest.sync()
+        assert {d.name for d in guest.datasets.get_all()} == {"wildcard"}
+        owner._rds.share_dataset("explicit", [GUEST])
+        guest = replacement()
+        pair(owner, guest)
+        guest.sync()
+        assert {d.name for d in guest.datasets.get_all()} == {"explicit", "wildcard"}
 
 
 @pytest.fixture

@@ -14,6 +14,7 @@ Two ways to use this:
 import logging
 import signal
 import time
+from importlib import import_module
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -21,6 +22,7 @@ from syft.sync.peers.peer_store import datasite_crypto_keys_path
 from syft.version import SYFT_VERSION
 
 from syft_enclaves.attestation.claims import build_claims
+from syft_enclaves.attestation.envelope import AttestationKind
 
 from syft_enclaves.client import SyftEnclaveClient
 from syft_enclaves.evidence.key_bundle import write_public_bundle
@@ -72,6 +74,10 @@ class EnclaveRunner:
 
         logger.info("init step 1/3: initializing")
         self._on_initializing()
+        if self.attestation_provider == "nitro":
+            # The validator uses packaging from the Nitro extra.
+            validator = import_module("syft_enclaves.nitro_jobs")
+            self.client._rds.job_runner.validate_run_dir = validator.validate_nitro_job
         logger.info("init step 1/3: initializing complete")
 
         logger.info("init step 2/3: attesting")
@@ -97,7 +103,7 @@ class EnclaveRunner:
             self._accept_peers()
             self.client.sync()
             self.client.receive_jobs()
-            self.client.run_jobs()
+            self.client.run_jobs(stream_output=self.attestation_provider != "nitro")
             self.client.distribute_results()
         except Exception:
             logger.exception("Error during tick")
@@ -122,7 +128,7 @@ class EnclaveRunner:
     def _on_initializing(self) -> None:
         """Validate configuration; optionally wipe state for a clean slate."""
         logger.info("Initializing enclave for %s", self.client.email)
-        if self.fresh_state:
+        if self.fresh_state and self.attestation_provider != "nitro":
             logger.warning(
                 "fresh_state=true — wiping ALL SyftBox state "
                 "(local folder + Google Drive files) before init"
@@ -148,6 +154,13 @@ class EnclaveRunner:
         logger.info(
             "TEE detected (%s) — collecting attestation evidence", provider.kind.value
         )
+        if (
+            provider.kind == AttestationKind.NITRO
+            and self.attestation_provider != "nitro"
+        ):
+            raise ValueError(
+                "Configure S3 storage and the explicit Nitro provider for this guest"
+            )
         # The key bundle and claims first: on a target that commits to them in
         # the token, the digest has to exist before minting.
         claims = self._build_claims()
@@ -208,6 +221,8 @@ class EnclaveRunner:
                 claims=claims,
             )
         except OSError as e:
+            if self.attestation_provider == "nitro":
+                raise
             # Not fatal: peers can still fall back to the Drive-published
             # bundle, they just lose the attestation binding.
             logger.warning("Could not publish the public key bundle: %s", e)

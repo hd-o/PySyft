@@ -22,6 +22,7 @@ provider is: write a function returning ``bytes``, add it to
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -30,14 +31,41 @@ from pathlib import Path
 
 import requests
 from syft_job.logging_config import defer_to_root_logging
+from syft.sync.connections.s3.config import S3ConnectionConfig, S3Roster
 
 from syft_enclaves._unix_socket import UnixSocketConnection
 from syft_enclaves.evidence.tinfoil import TINFOIL_ATTESTATION_PATH
+from syft_enclaves.settings import EnclaveSettings
 
 logger = logging.getLogger(__name__)
 
 TEE_SOCKET_PATH = "/run/container_launcher/teeserver.sock"
 DEFAULT_TOKEN_PATH = Path("/run/syft-enclave/token.json")
+VERIFIED_ROSTER = Path("/run/syft-enclave/verified-roster.json")
+
+
+def verified_nitro_storage(settings: EnclaveSettings) -> S3ConnectionConfig:
+    """Use one authenticated roster snapshot for both guest enrollment and peering."""
+    storage = settings.storage
+    if storage is None:
+        raise ValueError("Missing Nitro S3 storage")
+    raw = (
+        settings.roster_content.encode()
+        if settings.roster_content is not None
+        else storage.roster_path.read_bytes()
+    )
+    if hashlib.sha256(raw).hexdigest() != settings.roster_sha256:
+        raise ValueError("Guest S3 roster differs from the measured deployment")
+    members = S3Roster.model_validate_json(raw).aws_members
+    if not members[settings.email].nitro_policy_sha256:
+        raise ValueError("Guest must have a Nitro enrollment")
+    for owner in settings.data_owners:
+        if owner not in members or not members[owner].key_fingerprint:
+            raise ValueError(
+                f"Missing pinned participant identity for approver {owner}"
+            )
+    write_atomic(VERIFIED_ROSTER, raw)
+    return storage.model_copy(update={"roster_path": VERIFIED_ROSTER})
 
 
 # ---------------------------------------------------------------------------

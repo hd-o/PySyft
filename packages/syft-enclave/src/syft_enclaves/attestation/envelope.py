@@ -25,6 +25,7 @@ class AttestationKind(str, Enum):
 
     CONFIDENTIAL_SPACE = "confidential_space"
     TINFOIL = "tinfoil"
+    NITRO = "nitro"
 
 
 # Confidential Space has no predicate URI of its own — the evidence is an OIDC
@@ -35,6 +36,7 @@ CONFIDENTIAL_SPACE_FORMAT = (
 # Tinfoil's formats come from the enclave's own attestation document; see
 # https://docs.tinfoil.sh/verification/predicate.
 TINFOIL_FORMAT_PREFIX = "https://tinfoil.sh/predicate/"
+NITRO_FORMAT = "https://syft.openmined.org/predicate/aws-nitro/v1"
 
 #: The key this package owns in ``VersionInfo.extra``. Nothing in ``syft``
 #: refers to it; it is defined and read here only.
@@ -43,6 +45,7 @@ EXTRA_KEY = "attestation"
 _FORMATS: dict[AttestationKind, tuple[str, ...]] = {
     AttestationKind.CONFIDENTIAL_SPACE: (CONFIDENTIAL_SPACE_FORMAT,),
     AttestationKind.TINFOIL: (TINFOIL_FORMAT_PREFIX,),
+    AttestationKind.NITRO: (NITRO_FORMAT,),
 }
 
 

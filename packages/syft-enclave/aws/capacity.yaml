@@ -1,0 +1,92 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One PySyft ECS Managed Instances capacity provider for confidential tasks.
+Parameters:
+  Vpc:
+    Type: AWS::EC2::VPC::Id
+  Subnets:
+    Type: List<AWS::EC2::Subnet::Id>
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: { Ref: AWS::StackName }
+  HostSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PySyft Nitro parent outbound TLS
+      VpcId: { Ref: Vpc }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: { Fn::Sub: 'ecsInstanceRole-${AWS::StackName}' }
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - {
+            Fn::Sub: 'arn:${AWS::Partition}:iam::aws:policy/AmazonECSInstanceRolePolicyForManagedInstances',
+          }
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [{ Ref: InstanceRole }]
+  InfrastructureRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': { Ref: 'AWS::AccountId' }
+      ManagedPolicyArns:
+        - {
+            Fn::Sub: 'arn:${AWS::Partition}:iam::aws:policy/AmazonECSInfrastructureRolePolicyForManagedInstances',
+          }
+      Policies:
+        - PolicyName: LimitPassedEc2Role
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Deny
+                Action: iam:PassRole
+                NotResource: { Fn::GetAtt: [InstanceRole, Arn] }
+  Capacity:
+    Type: AWS::ECS::CapacityProvider
+    Properties:
+      ClusterName: { Ref: Cluster }
+      Name: { Fn::Sub: '${AWS::StackName}-nitro' }
+      ManagedInstancesProvider:
+        InfrastructureRoleArn: { Fn::GetAtt: [InfrastructureRole, Arn] }
+        InstanceLaunchTemplate:
+          Ec2InstanceProfileArn: { Fn::GetAtt: [Profile, Arn] }
+          NitroEnclavesEnabled: true
+          CapacityOptionType: ON_DEMAND
+          InstanceRequirements:
+            AllowedInstanceTypes: [m7i.2xlarge]
+            VCpuCount: { Min: 8, Max: 8 }
+            MemoryMiB: { Min: 32768, Max: 32768 }
+          NetworkConfiguration:
+            Subnets: { Ref: Subnets }
+            SecurityGroups: [{ Ref: HostSecurityGroup }]
+          StorageConfiguration: { StorageSizeGiB: 30 }
+  Association:
+    Type: AWS::ECS::ClusterCapacityProviderAssociations
+    Properties:
+      Cluster: { Ref: Cluster }
+      CapacityProviders: [{ Ref: Capacity }]
+      DefaultCapacityProviderStrategy:
+        - { CapacityProvider: { Ref: Capacity }, Weight: 1 }
+Outputs:
+  Cluster:
+    Value: { Ref: Cluster }
+  Capacity:
+    Value: { Ref: Capacity }

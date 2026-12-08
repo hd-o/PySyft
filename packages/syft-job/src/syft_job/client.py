@@ -414,8 +414,8 @@ class JobClient(BaseJobClient):
         )
         return fallback
 
-    def _generate_python_run_script(
-        self,
+    @staticmethod
+    def generate_python_run_script(
         entrypoint_path: str,
         dependencies: List[str],
         has_pyproject: bool,
@@ -552,7 +552,7 @@ python {entrypoint_path}
         # Generate bash script for Python execution
         dependencies = dependencies or []
         has_pyproject = pyproject_path is not None and pyproject_path.exists()
-        bash_script = self._generate_python_run_script(
+        bash_script = self.generate_python_run_script(
             entrypoint, dependencies, has_pyproject, install_source
         )
 

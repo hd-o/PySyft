@@ -21,6 +21,15 @@ dependencies = [
 # Space has no use for. The enclave container never needs it either — it reads
 # its own evidence from a file and never verifies itself.
 [project.optional-dependencies]
+nitro = [
+    "syft[aws]>=0.10.0",
+    "cbor2>=6.1,<7",
+    "cryptography>=45",
+    "packaging>=24",
+    "pyopenssl>=25",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+]
 tinfoil = [
     "tinfoil>=0.14.0",
     "pyyaml>=6.0",  # reading the measured tinfoil-config.yml

@@ -6,6 +6,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from syft.sync.connections.exceptions import ConnectionUnavailableError
+from syft.sync.connections.s3.nitro import NitroPeerKeys
 
 try:
     from botocore.exceptions import ConnectionError as SDKConnectionError
@@ -38,6 +39,7 @@ class S3Storage:
         self.client = client
         self.bucket = bucket
         self.email = email
+        self.nitro: NitroPeerKeys | None = None
         self.peers = tuple(dict.fromkeys(peer for peer in peers if peer != email))
         self._writable = (self.member() + "/",) + tuple(
             self.pair(email, peer) + "/" for peer in self.peers
@@ -51,6 +53,8 @@ class S3Storage:
             raise ValueError(f"{peer!r} is not enrolled in this S3 collaboration")
 
     def member(self, *parts: str) -> str:
+        if self.nitro and self.nitro.own_boot and parts:
+            parts = ("boots", self.nitro.own_boot, *parts)
         return "/".join(["members", component(self.email), *map(component, parts)])
 
     def pair(self, sender: str, recipient: str, *parts: str) -> str:
@@ -60,6 +64,11 @@ class S3Storage:
             self.require_peer(sender)
         else:
             raise ValueError("Mailbox must include the authenticated participant")
+        if self.nitro and parts:
+            peer = recipient if sender == self.email else sender
+            boot = self.nitro.boot(peer)
+            if boot:
+                parts = ("boots", boot, *parts)
         return "/".join(map(component, ("pairs", sender, recipient, *parts)))
 
     def _check_key(self, key: str, *, write: bool = False) -> None:
@@ -118,6 +127,20 @@ class S3Storage:
         self._check_key(key)
         page = self._call("list_objects_v2", Prefix=key, MaxKeys=1)
         return any(obj["Key"] == key for obj in page.get("Contents", ()))
+
+    def directories(self, prefix: str) -> Iterator[str]:
+        """List immediate subdirectories for cleanup, without loading their objects."""
+        self._check_key(prefix)
+        options = {}
+        while True:
+            page = self._call(
+                "list_objects_v2", Prefix=prefix, Delimiter="/", **options
+            )
+            for directory in page.get("CommonPrefixes", ()):
+                yield directory["Prefix"]
+            if not page.get("IsTruncated"):
+                break
+            options = {"ContinuationToken": page["NextContinuationToken"]}
 
     def get_optional(self, key: str) -> bytes | None:
         current = self.get_version(key)

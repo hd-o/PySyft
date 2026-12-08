@@ -87,6 +87,28 @@ def test_approve_refuses_when_already_approved(tmp_path: Path):
         job.approve()
 
 
+def test_rewrapping_review_preserves_issuing_boot(tmp_path):
+    job = _make_enclave_job(tmp_path)
+    old = EnclaveJobInfo.from_job_info(
+        job, approval_dir_for=lambda directory, peer: directory / "boot-a"
+    )
+    # A second process attested B while the owner was acting on its A handle.
+    wrapped = EnclaveJobInfo.from_job_info(
+        old, approval_dir_for=lambda directory, peer: directory / "boot-b"
+    )
+    for boot in ("boot-a", "boot-b"):
+        PartyApprovalStatus(party=DO_EMAIL).save_json(
+            job.job_review_path / boot / enclave_approval_file_name(DO_EMAIL)
+        )
+    assert not wrapped.can_approve
+    with pytest.raises(PermissionError):
+        wrapped.approve()
+    assert all(
+        PartyApprovalStatus.load_json(p).status == JobStatus.PENDING
+        for p in job.job_review_path.glob("*/*_approval_state.json")
+    )
+
+
 def test_enclave_without_data_owners_never_approves(tmp_path: Path):
     """The enclave runs only an approved job, so no data owners means no run."""
     job = _make_enclave_job(tmp_path)

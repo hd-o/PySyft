@@ -13,12 +13,23 @@ echo "syft version: $(python -c 'from syft import __version__; print(__version__
 # src/syft_enclaves/bootstrap.py for details.
 : "${SYFT_ENCLAVE_TOKEN_PATH:=/run/syft-enclave/token.json}"
 export SYFT_ENCLAVE_TOKEN_PATH
-python -m syft_enclaves.bootstrap
+if [ -z "${SYFT_ENCLAVE_STORAGE:-}" ]; then
+    python -m syft_enclaves.bootstrap
+else
+    # The endpoint may start before the runner. Never serve a previous
+    # process's keys while waiting for this boot to publish its claims.
+    install -d -m 700 /run/syft-enclave
+    boot_dir=$(mktemp -d /run/syft-enclave/boot.XXXXXXXX)
+    export SYFT_ENCLAVE_PUBLIC_BUNDLE_PATH="$boot_dir/public_bundle.json"
+    export SYFT_ENCLAVE_WORKSPACE_ROOT="$boot_dir"
+fi
 
 if [ -S "$CS_TEE_SOCKET" ]; then
     echo "Confidential Space detected: launcher socket at $CS_TEE_SOCKET"
 elif [ -f "$TINFOIL_ATTESTATION" ]; then
     echo "Tinfoil detected: attestation document at $TINFOIL_ATTESTATION"
+elif [ -c /dev/nsm ]; then
+    echo "Nitro Security Module detected"
 else
     echo "WARNING: no TEE detected (looked for $CS_TEE_SOCKET and $TINFOIL_ATTESTATION)"
     echo "The attestation endpoint will return deployment instructions instead of real evidence."

@@ -1,6 +1,7 @@
 import logging
 import os
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Optional
 
 from syft.sync.utils.syftbox_utils import lowercase_email
@@ -20,6 +21,7 @@ from syft_rds import SyftRDSClient, SyftRDSClientConfig
 from syft_rds.waiting import JobCheck, JobStatusArg, wait_for_job
 
 from syft.sync.connections.protocols import Connections
+from syft.sync.connections.s3.config import S3ConnectionConfig
 from syft.sync.encryption_policy import EncryptionPolicy
 from syft.sync.peers.peer import Peer
 from syft.sync.peers.peer_list import PeerList
@@ -31,6 +33,13 @@ from syft.sync.utils.waiting import (
 from syft.sync.version.peer_manager import CompatAction
 from syft_enclaves.attestation.dispatch import policy_for, verify_evidence
 from syft_enclaves.attestation.envelope import AttestationEvidence
+from syft_enclaves.attestation.nitro import (
+    NitroAppraisalPolicy,
+    NitroAttestationResult,
+    fetch_nitro_evidence,
+    verify_nitro_evidence,
+)
+from syft_enclaves.optional_deps import require
 from syft_enclaves.enclave_job_client import EnclaveJobClient
 from syft_enclaves.enclave_job_info import (
     EnclaveJobInfo,
@@ -148,6 +157,42 @@ class SyftEnclaveClient:
 
     def validate_peer_ready(self, peer_email: str) -> Peer:
         return self._rds.validate_peer_ready(peer_email)
+
+    def attest_nitro_peer(
+        self,
+        peer_email: str,
+        *,
+        endpoint: str,
+        policy: NitroAppraisalPolicy,
+        kms_profile: str | None = None,
+    ) -> NitroAttestationResult:
+        """Challenge the guest before peering or releasing queued S3 messages.
+
+        The local policy names the enclave, approvers, expected task measurement
+        and owner-controlled KMS verifier key. The endpoint returns public evidence.
+        Use ``kms_profile`` for a role in the account holding that key. It
+        defaults to the S3 participant's profile.
+        """
+        peering = self._rds.peer_manager.authenticated_peering
+        if peering is None or policy.expected_email != peer_email:
+            raise ValueError("Nitro verification requires the intended S3 enclave")
+        challenge = peering.begin_nitro_attestation(peer_email)
+        evidence = fetch_nitro_evidence(endpoint, challenge)
+        storage = self._rds.sync_engine.config.connection_router_config.p2p_con
+        sdk = require("boto3", extra="nitro", feature="ECS signer verification")
+        session = sdk.Session(profile_name=kms_profile or storage.profile)
+        kms = session.client("kms", region_name=policy.kms_key_arn.split(":")[3])
+        result = verify_nitro_evidence(
+            evidence, policy=policy, challenge=challenge, kms_client=kms
+        )
+        peering.accept_nitro_attestation(
+            peer_email,
+            challenge,
+            result.verified_key_bundle,
+            policy.sha256,
+            result.expires_at,
+        )
+        return result
 
     def attest_peer(
         self,
@@ -312,8 +357,16 @@ class SyftEnclaveClient:
     def create_dataset(self, *args, **kwargs):
         return self._rds.create_dataset(*args, **kwargs)
 
+    def share_dataset(self, tag: str, users: list[str] | str) -> None:
+        """Grant mock dataset access to the named participants."""
+        self._rds.share_dataset(tag, users)
+
     def share_private_dataset(self, tag: str, enclave_email: str):
         self._rds.share_private_dataset(tag, enclave_email)
+
+    def reprovision_pending_job(self, job: JobInfo) -> None:
+        """Resend this researcher's retained pending submission to a freshly attested guest."""
+        self._rds.reprovision_pending_job(job)
 
     @property
     def datasets(self) -> SyftDatasetManager:
@@ -392,7 +445,21 @@ class SyftEnclaveClient:
             job,
             required_approvers=required,
             on_file_change=self._push_file,
+            approval_dir_for=self._approval_dir,
         )
+
+    def _approval_dir(self, review_dir: Path, guest: str) -> Path:
+        """Only a vote from the guest boot issuing this review can authorize its job."""
+        peering = self._rds.peer_manager.authenticated_peering
+        if peering is None or peering.nitro is None:
+            return review_dir
+        keys = peering.nitro
+        if guest == self.email and keys.own_boot:
+            return review_dir / "boots" / keys.own_boot
+        if guest in keys.policies:
+            # Before first attestation there is no boot subfolder to approve.
+            return review_dir / "boots" / (keys.last_attested_boot(guest) or "")
+        return review_dir
 
     def submit_python_job(
         self,
@@ -435,7 +502,7 @@ class SyftEnclaveClient:
         )
         if share_files:
             warn_if_submitter_not_named(share_files, self.email)
-        self._rds.sync_engine.push_job_files(job_dir)
+        self._rds.push_job_submission(job_dir)
 
     def _check_can_submit_to(self, enclave_email: str, ignore_peer_version: bool):
         """Raise when the enclave's version is unknown or incompatible.
@@ -451,7 +518,7 @@ class SyftEnclaveClient:
         result.raise_on_skip(operation="submit job")
         result.maybe_warn()
 
-    def run_jobs(self) -> None:
+    def run_jobs(self, *, stream_output: bool = True) -> None:
         """Run approved enclave jobs.
 
         A job counts as approved when every data owner approved this same
@@ -472,6 +539,7 @@ class SyftEnclaveClient:
         # of the receipt a sync later.
         self._rds.process_approved_jobs(
             force_execution=True,
+            stream_output=stream_output,
             share_logs_with_submitter=False,
             share_outputs_with_submitter=self.receipts is None,
         )
@@ -509,7 +577,9 @@ class SyftEnclaveClient:
         """
         review = job.job_review_path
         shared = {}
-        requests = logs_requested_by_all_parties(review, self.data_owners)
+        requests = logs_requested_by_all_parties(
+            self._approval_dir(review, self.email), self.data_owners
+        )
         for log_file, request in requests.items():
             name = write_log_head(review, log_file, request.n_chars)
             if name is not None:
@@ -587,6 +657,10 @@ class SyftEnclaveClient:
             raise TypeError(
                 f"Job '{job.name}' is not an enclave job, so it carries no "
                 f"read permissions. Approve it through the datasite client."
+            )
+        if not job.is_current_review:
+            raise PermissionError(
+                "The enclave boot changed. Sync and read the new job review."
             )
         return self._as_enclave_job(job)
 
@@ -737,7 +811,8 @@ class SyftEnclaveClient:
         """
         datasite_dir = self._rds.syftbox_folder / self._rds.email
         syncer = self._rds.sync_engine.datasite_owner_syncer
-        approval_files = [review_dir / enclave_approval_file_name(e) for e in do_emails]
+        approvals = self._approval_dir(review_dir, self.email)
+        approval_files = [approvals / enclave_approval_file_name(e) for e in do_emails]
         files_by_datasite_path = {
             f.relative_to(datasite_dir): f.read_bytes()
             for f in (*approval_files, review_dir / "state.yaml")
@@ -776,7 +851,10 @@ class SyftEnclaveClient:
                 party=do_email,
                 dataset=",".join(datasets.get(do_email, [])),
             )
-            approval.save_json(review_dir / enclave_approval_file_name(do_email))
+            approval.save_json(
+                self._approval_dir(review_dir, self.email)
+                / enclave_approval_file_name(do_email)
+            )
 
     def _set_job_permissions(
         self,
@@ -793,6 +871,7 @@ class SyftEnclaveClient:
         ctx = SyftPermContext(datasite=datasite)
         inbox_rel = job_manager.submission_dir(ref).relative_to(datasite)
         review_rel = job_manager.review_dir(ref).relative_to(datasite)
+        approvals_rel = self._approval_dir(review_rel, self.email)
 
         for do_email in dict.fromkeys([*read_dos, *approval_dos]):
             ctx.open(inbox_rel).grant_read_access(do_email)
@@ -807,12 +886,12 @@ class SyftEnclaveClient:
                 enclave_approval_file_name(do_email),
                 log_request_file_name(do_email),
             ):
-                ctx.open(review_rel / name).grant_write_access(do_email)
+                ctx.open(approvals_rel / name).grant_write_access(do_email)
 
         # Each DO and the submitter show who approved the job, and which files.
         approval_readers = list(dict.fromkeys([ref.ds_email, *approval_dos]))
         for party in approval_dos:
-            approval_file = ctx.open(review_rel / enclave_approval_file_name(party))
+            approval_file = ctx.open(approvals_rel / enclave_approval_file_name(party))
             for email in approval_readers:
                 approval_file.grant_read_access(email)
 
@@ -844,14 +923,19 @@ class SyftEnclaveClient:
         data_owners: list[str] | None = None,
         persist_owner_state: bool = False,
         persist_watcher_state: bool = False,
+        *,
+        storage: S3ConnectionConfig | None = None,
+        workspace_root: Path | None = None,
     ) -> "SyftEnclaveClient":
-        """Build an enclave client backed by a real Google Drive connection.
+        """Build the production enclave client with Google Drive or S3 storage.
 
         An enclave always requires encryption with every peer.
 
         Args:
             email: The enclave datasite's email address.
             token_path: Path to a pre-authorized Google Drive OAuth token.
+            storage: For Nitro, the S3 collaboration and enrolled identities.
+            workspace_root: Private directory dedicated to this guest boot.
             data_owners: Emails whose approval gates every job on this enclave.
             persist_owner_state: Keep the state used to restore this datasite
                 later: the owner's event log, rolling state and checkpoints.
@@ -862,6 +946,10 @@ class SyftEnclaveClient:
                 Off by default, because an enclave gets a new key at each boot
                 and cannot read state saved with an older key.
         """
+        if storage is not None and token_path is not None:
+            raise ValueError("A Google token cannot be used with S3 storage")
+        if storage is not None and workspace_root is None:
+            workspace_root = Path(mkdtemp(prefix="syft-nitro-"))
         config = SyftRDSClientConfig.for_jupyter(
             email=email,
             has_ds_role=True,
@@ -871,7 +959,16 @@ class SyftEnclaveClient:
             persist_owner_state=persist_owner_state,
             persist_watcher_state=persist_watcher_state,
             freeze_private_datasets=True,
+            storage=storage,
+            workspace_root=workspace_root,
         )
+        if (
+            storage is not None
+            and config.sync.peer_manager_config.crypto_keys_path.exists()
+        ):
+            raise ValueError(
+                "A Nitro boot requires fresh keys in an empty guest-private workspace"
+            )
 
         # Note: We do not currently provide the ability to load encryption keys passed during creation of enclave.
         # To be able to support loading existing enclave private keys, we need to have Key release flow , like we have for releasing

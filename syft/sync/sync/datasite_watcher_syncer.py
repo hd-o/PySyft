@@ -1,5 +1,6 @@
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Iterable
 
@@ -8,6 +9,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from syft.sync.callback_mixin import BaseModelCallbackMixin
 from syft.sync.connections.connection_router import ConnectionRouter
 from syft.sync.connections.exceptions import ConnectionUnavailableError
+from syft.sync.connections.s3.peering import S3PeeringConnection
 from syft.sync.messages.proposed_filechange import (
     ProposedFileChange,
     ProposedFileChangesMessage,
@@ -186,9 +188,17 @@ class DatasiteWatcherSyncer(BaseModelCallbackMixin):
         for message_paths in split_by_size(sized_paths, MAX_MESSAGE_SIZE):
             message = self._message_from_files(recipient, message_paths)
             # The DO refuses a copy that an upload stored before a stop.
-            self.connection_router.watcher_send_proposed_file_changes_message(
-                recipient, message
+            peering = self.connection_router.connections.peering_con
+            nitro = peering.nitro if isinstance(peering, S3PeeringConnection) else None
+            publication = (
+                nitro.sending_proposal(recipient, message)
+                if nitro and recipient in nitro.policies
+                else nullcontext()
             )
+            with publication:
+                self.connection_router.watcher_send_proposed_file_changes_message(
+                    recipient, message
+                )
             self._record_sent_hashes(message)
             self.send_queue.remove_paths(
                 recipient, recipient_datasite_entry_ids, message_paths

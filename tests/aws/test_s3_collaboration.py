@@ -28,7 +28,7 @@ PROFILES = {
 
 
 @contextmanager
-def simulated_collaboration(tmp_path, monkeypatch):
+def simulated_collaboration(tmp_path, monkeypatch, participant_profiles=PROFILES):
     moto = pytest.importorskip("moto")
     with moto.mock_aws():
         bucket = "syft-simulated-trial"
@@ -37,7 +37,7 @@ def simulated_collaboration(tmp_path, monkeypatch):
         operator.client("s3").create_bucket(Bucket=bucket)
         profiles = []
         roles = {}
-        for email, profile in PROFILES.items():
+        for email, profile in participant_profiles.items():
             role = operator.client("iam").create_role(
                 RoleName=profile, Path="/syft/test/", AssumeRolePolicyDocument="{}"
             )["Role"]

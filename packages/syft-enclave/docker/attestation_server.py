@@ -25,6 +25,8 @@ from syft_enclaves.evidence.key_bundle import (
     read_public_bundle,
     sign_nonce,
 )
+from syft_enclaves.attestation.nitro import CHALLENGE_BYTES
+from syft_enclaves.evidence.nitro import NitroProvider
 from syft_enclaves.settings import AttestationSettings
 from syft_enclaves.evidence.tee_token import validate_nonce
 
@@ -68,6 +70,11 @@ def index():
 
 @app.get("/health")
 def health():
+    if AttestationSettings().attestation_provider == AttestationKind.NITRO:
+        if not NitroProvider.detect() or not read_claims():
+            return JSONResponse(
+                status_code=503, content={"status": "waiting_for_nitro_guest"}
+            )
     return {"status": "ok"}
 
 
@@ -94,6 +101,8 @@ def attestation(nonce: str | None = None):
         return _not_in_a_tee(version)
     if provider.kind == AttestationKind.CONFIDENTIAL_SPACE:
         return _not_served_on_confidential_space()
+    if isinstance(provider, NitroProvider):
+        return _nitro_attestation(provider, nonce)
 
     try:
         evidence = provider.collect()
@@ -141,6 +150,27 @@ def _not_served_on_confidential_space() -> JSONResponse:
             )
         },
     )
+
+
+def _nitro_attestation(
+    provider: NitroProvider, nonce: str | None
+) -> dict | JSONResponse:
+    """Bind only the caller's challenge and the runner's own current claims."""
+    if nonce is None or len(nonce) != 2 * CHALLENGE_BYTES:
+        return JSONResponse(
+            status_code=400, content={"error": "Expected a 32-byte hex nonce"}
+        )
+    try:
+        challenge = bytes.fromhex(nonce)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"error": "Invalid Nitro nonce"})
+    claims = read_claims()
+    if not claims:
+        return JSONResponse(
+            status_code=503, content={"error": "Guest keys are not ready"}
+        )
+    evidence = provider.collect(claims, challenge=challenge)
+    return {"evidence": evidence.to_version_field()}
 
 
 def _not_in_a_tee(version: str) -> dict:

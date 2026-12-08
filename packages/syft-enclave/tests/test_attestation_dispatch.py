@@ -163,6 +163,18 @@ def test_importing_syft_enclaves_does_not_pull_in_the_tinfoil_sdk():
     assert result.returncode == 0, result.stderr
 
 
+def test_enclave_import_without_nitro_job_dependencies():
+    code = (
+        "import sys; sys.modules['packaging'] = None; "
+        "from syft_enclaves import EnclaveRunner; "
+        "assert 'syft_enclaves.nitro_jobs' not in sys.modules"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 class TestAdoptingVerifiedKeys:
     """attest_peer installs a peer's keys only when attestation bound them.
 

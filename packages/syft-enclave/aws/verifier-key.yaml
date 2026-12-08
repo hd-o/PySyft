@@ -1,0 +1,67 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Owner-controlled KMS key for verifying a Nitro ECS task signer.
+Parameters:
+  OwnerRoleArn:
+    Type: String
+  KeyAdministratorArn:
+    Type: String
+  PolicyPcr17:
+    Type: String
+    AllowedPattern: '[0-9a-f]{96}'
+Resources:
+  VerifierKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Owner's PySyft Nitro signer verifier
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageVerifierKey
+            Effect: Allow
+            Principal: { AWS: { Ref: KeyAdministratorArn } }
+            Action:
+              - kms:DescribeKey
+              - kms:GetKeyPolicy
+              - kms:PutKeyPolicy
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:ListResourceTags
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: '*'
+          - Sid: ReadVerifierPolicy
+            Effect: Allow
+            Principal: { AWS: { Ref: OwnerRoleArn } }
+            Action: kms:GetKeyPolicy
+            Resource: '*'
+          - Sid: VerifyEnrolledTask
+            Effect: Allow
+            Principal: { AWS: { Ref: OwnerRoleArn } }
+            Action: kms:GenerateDataKey
+            Resource: '*'
+            Condition:
+              StringEqualsIgnoreCase:
+                'kms:RecipientAttestation:PCR8:ServiceName': ecs.amazonaws.com
+                'kms:RecipientAttestation:PCR17': { Ref: PolicyPcr17 }
+          - Sid: DenyOtherSigners
+            Effect: Deny
+            Principal: '*'
+            Action: kms:GenerateDataKey
+            Resource: '*'
+            Condition:
+              StringNotEqualsIgnoreCase:
+                {
+                  'kms:RecipientAttestation:PCR8:ServiceName': ecs.amazonaws.com,
+                }
+          - Sid: DenyOtherPolicies
+            Effect: Deny
+            Principal: '*'
+            Action: kms:GenerateDataKey
+            Resource: '*'
+            Condition:
+              StringNotEqualsIgnoreCase:
+                { 'kms:RecipientAttestation:PCR17': { Ref: PolicyPcr17 } }
+Outputs:
+  KeyArn:
+    Value: { Fn::GetAtt: [VerifierKey, Arn] }
