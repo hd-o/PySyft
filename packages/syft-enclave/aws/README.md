@@ -94,6 +94,11 @@ echo "$uri@$digest"
 Use the emitted single-platform image digest in a local `trial.tfvars`.
 Supply real subnet IDs, IAM principals, and the independently obtained
 fingerprints. This example authorizes two owners and one researcher.
+For a one-owner deployment, set `data_owners = ["alice@example.org"]`
+and omit Bob from `participants`. Give each verifier the same one-owner
+list in `expected_data_owners` and use only Alice's handle in the sample
+job. The guest requires approval from every configured owner, so Alice's
+approval is enough to run the job.
 
 ```hcl
 name           = "syft-nitro-trial"
@@ -210,14 +215,14 @@ me.wait_until_peered(guest)
 
 ## Exercise the job and restart
 
-Pair the researcher with both owners. Each owner registers a synthetic
+Pair the researcher with each configured owner. Each owner registers a synthetic
 dataset with a mock and a private file, grants mock access to the researcher
 and guest, then calls `share_private_dataset(tag, guest)`. The researcher
-syncs and uses `submit_python_job` with both owners' dataset tags. The owners
+syncs and uses `submit_python_job` with the owners' dataset tags. The owners
 inspect the submitted files and use `approve_job` on their respective copies.
-One approval leaves the job pending. After the second approval, the researcher
-can sync and read the output. Named readers get logs only when the owners
-agree. Each participant can run the following on their own workstation.
+The researcher can sync and read the output once every owner has approved.
+Named readers get logs only when all owners agree. Each participant can run
+the following on their own workstation.
 
 1. The researcher calls `ds.add_peer(owner_email)` for each owner. On
    their own client each owner calls `me.load_peers()`, then
@@ -238,8 +243,8 @@ agree. Each participant can run the following on their own workstation.
    me.sync()
    ```
 
-3. On the researcher's machine, save the following as `main.py`. Both
-   owners should recognize their handles. This job returns only a digest.
+3. On the researcher's machine, save the following as `main.py`. Use the
+   configured owner handles. This job returns only a digest.
 
    ```python
    from hashlib import sha256
@@ -256,8 +261,8 @@ agree. Each participant can run the following on their own workstation.
    ```
 
 4. The researcher submits the job. Each owner inspects the received code
-   before approving. Pause after the first approval and confirm on the
-   other owner's client that the job is pending.
+   before approving. With two owners, pause after the first approval and
+   confirm on the other owner's client that the job is pending.
 
    ```python
    # Researcher
@@ -271,7 +276,7 @@ agree. Each participant can run the following on their own workstation.
    job = me.wait_until_has_job("digest", where=lambda j: j.can_approve)
    me.approve_job(job)
 
-   # Researcher, after both approvals
+   # Researcher, after all owners approve
    result = ds.wait_until_has_job("digest", where=lambda j: bool(j.output_paths))
    print(result.output_paths[0].read_text())
    ```

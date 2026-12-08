@@ -37,10 +37,11 @@ variable "verifier_cidrs" {
 }
 variable "enclave_email" { type = string }
 variable "data_owners" {
-  type = set(string)
+  type        = set(string)
+  description = "Enrolled owner emails whose approval is required for every job."
   validation {
-    condition     = length(var.data_owners) >= 2
-    error_message = "Supply at least two independently enrolled data owners."
+    condition     = length(var.data_owners) > 0
+    error_message = "Supply at least one enrolled data owner."
   }
 }
 variable "participants" {

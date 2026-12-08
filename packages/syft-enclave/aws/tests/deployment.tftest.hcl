@@ -67,3 +67,33 @@ run "pin_guest_and_owners" {
     error_message = "Sign the exact guest roster and configured approvers in the task policy."
   }
 }
+
+run "pin_guest_and_single_owner" {
+  command = apply
+
+  variables {
+    data_owners = ["a@example.org"]
+    participants = {
+      "a@example.org"          = var.participants["a@example.org"]
+      "researcher@example.org" = { principal_arn = "arn:aws:iam::111111111111:user/researcher", key_fingerprint = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
+    }
+  }
+
+  assert {
+    condition = (
+      local.guest_environment.SYFT_ENCLAVE_DATA_OWNERS == "a@example.org" &&
+      toset([for member in jsondecode(local.roster).members : member.id]) == toset(["a@example.org", "researcher@example.org", "enclave@example.org"])
+    )
+    error_message = "The task must enroll the owner, researcher, and guest with only the owner as approver."
+  }
+}
+
+run "reject_deployment_without_owners" {
+  command = plan
+
+  variables {
+    data_owners = []
+  }
+
+  expect_failures = [var.data_owners]
+}

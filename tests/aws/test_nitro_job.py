@@ -35,11 +35,11 @@ def pair(requester, approver):
     approver.load_peers()
 
 
-def enrolled_clients(tmp_path, bucket, region, roles):
+def enrolled_clients(tmp_path, bucket, region, roles, *, owners=OWNERS):
     roster = tmp_path / "roster.json"
     members = []
-    for handle in PROFILES:
-        member = {"id": handle, "provider": "aws", **roles[handle]}
+    for handle, role in roles.items():
+        member = {"id": handle, "provider": "aws", **role}
         if handle == GUEST:
             member["nitro_policy_sha256"] = POLICY
         else:
@@ -53,10 +53,10 @@ def enrolled_clients(tmp_path, bucket, region, roles):
         )
 
     guest = SyftEnclaveClient.for_enclave(
-        GUEST, data_owners=list(OWNERS), storage=storage(GUEST)
+        GUEST, data_owners=list(owners), storage=storage(GUEST)
     )
     participants = []
-    for handle in (*OWNERS, DS):
+    for handle in (*owners, DS):
         login = login_ds if handle == DS else login_do
         client = login(
             handle, key_file=tmp_path / handle, storage=storage(handle), sync=False
@@ -109,12 +109,14 @@ def submit_analysis(tmp_path, owners, ds, guest_email):
     )
 
 
-def check_results(ds, alice, bob, combined):
+def check_results(ds, owners, combined):
+    log_reader, *other_owners = owners
     assert len(ds.jobs["digest"].output_paths) == 1
     expected = hashlib.sha256(combined.encode()).hexdigest()
     assert expected in ds.jobs["digest"].output_paths[0].read_text()
-    assert combined in (alice.jobs["digest"].job_review_path / "stdout.txt").read_text()
-    for client in (ds, bob):
+    log_path = log_reader.jobs["digest"].job_review_path / "stdout.txt"
+    assert combined in log_path.read_text()
+    for client in (ds, *other_owners):
         assert not (client.jobs["digest"].job_review_path / "stdout.txt").exists()
     return expected
 
@@ -169,38 +171,43 @@ def check_tampering(alice, ds):
         store.decrypt(alice.email, changed)
 
 
-def test_two_owner_s3_job(tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize(
+    "owner_handles", [OWNERS[:1], OWNERS], ids=["one-owner", "two-owners"]
+)
+def test_s3_job_requires_each_owner(tmp_path, monkeypatch, capfd, owner_handles):
     monkeypatch.setattr(
         "syft.sync.syftbox_manager.get_jupyter_default_syftbox_folder",
         lambda email: tmp_path / f"SyftBox-{email}",
     )
-    with simulated_collaboration(tmp_path, monkeypatch, PROFILES) as (
+    profiles = {handle: PROFILES[handle] for handle in (GUEST, DS, *owner_handles)}
+    with simulated_collaboration(tmp_path, monkeypatch, profiles) as (
         bucket,
         region,
         roles,
         operator,
     ):
-        guest, alice, bob, ds = enrolled_clients(tmp_path, bucket, region, roles)
+        guest, *owners, ds = enrolled_clients(
+            tmp_path, bucket, region, roles, owners=owner_handles
+        )
+        clients = (*owners, ds)
         capture_dir = tmp_path / "captured-application-messages"
-        for client in (alice, bob, ds):
+        for client in clients:
             capture_message_uploads(client, capture_dir / client.email)
-        for owner in (alice, bob):
+        for owner in owners:
             pair(ds, owner)
-        markers = share_inputs(tmp_path, (alice, bob), ds, GUEST)
+        markers = share_inputs(tmp_path, owners, ds, GUEST)
         guest.sync()
         ds.sync()
-        assert len(ds.datasets.get_all()) == 2
-        submit_analysis(tmp_path, OWNERS, ds, GUEST)
+        assert len(ds.datasets.get_all()) == len(owners)
+        submit_analysis(tmp_path, owner_handles, ds, GUEST)
         guest.sync()
         guest.receive_jobs()
-        alice.sync()
-        bob.sync()
-        alice.approve_job(alice.jobs["digest"])
-        guest.sync()
-        guest.run_jobs(stream_output=False)
-        assert guest.jobs["digest"].status == "pending"
-        bob.approve_job(bob.jobs["digest"])
-        guest.sync()
+        for owner in owners:
+            guest.run_jobs(stream_output=False)
+            assert guest.jobs["digest"].status == "pending"
+            owner.sync()
+            owner.approve_job(owner.jobs["digest"])
+            guest.sync()
         assert guest.jobs["digest"].status == "approved"
         approved_code = (
             guest.jobs["digest"].job_submission_path / "code" / "analysis.py"
@@ -211,15 +218,15 @@ def test_two_owner_s3_job(tmp_path, monkeypatch, capfd):
         approved_code.write_bytes(original)
         guest.run_jobs(stream_output=False)
         guest.distribute_results()
-        for client in (ds, alice, bob):
+        for client in clients:
             client.sync()
         assert guest.jobs["digest"].status == "done"
         combined = "".join(markers)
-        expected = check_results(ds, alice, bob, combined)
+        expected = check_results(ds, owners, combined)
         output = capfd.readouterr()
         assert combined not in output.out + output.err
-        check_uploads((alice, bob, ds), capture_dir, markers, expected)
-        check_tampering(alice, ds)
+        check_uploads(clients, capture_dir, markers, expected)
+        check_tampering(owners[0], ds)
         check_storage(operator.client("s3"), bucket, markers, expected)
 
 
@@ -343,7 +350,7 @@ def test_queued_approval_requires_new_guest_review(tmp_path, monkeypatch):
         guest.distribute_results()
         for client in (alice, bob, ds):
             client.sync()
-        check_results(ds, alice, bob, "".join(markers))
+        check_results(ds, (alice, bob), "".join(markers))
 
 
 def wait_for_new_boot(client, trial, old_boot):
@@ -456,7 +463,7 @@ def test_live_nitro_job(tmp_path, monkeypatch):
         "digest", where=lambda j: (j.job_review_path / "stdout.txt").exists(), **wait
     )
     bob.sync()
-    expected = check_results(ds, alice, bob, "".join(markers))
+    expected = check_results(ds, (alice, bob), "".join(markers))
     check_uploads(clients, capture_dir, markers, expected)
     check_tampering(alice, ds)
     s3 = boto3.Session(region_name=trial["region"]).client("s3")
