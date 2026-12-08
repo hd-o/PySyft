@@ -40,6 +40,7 @@ from syft.sync.sync.collection_spec import CollectionSyncSpec
 from syft.sync.sync.constants import CACHE_DIR, ROLLING_STATE_FILENAME
 from syft.sync.sync.delivery_tracker import (
     DeliveryPlan,
+    DeliveryTracker,
 )
 from syft.sync.utils.path_filters import is_normal_syncable_path
 from syft.sync.utils.syftbox_utils import (
@@ -228,8 +229,16 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
         datasite = config.syftbox_folder / config.email
         datasite.mkdir(parents=True, exist_ok=True)
 
+        event_cache = DataSiteOwnerEventCache.from_config(config.cache_config)
+        if config.persist_owner_state:
+            owner_store = connection_router.connections.owner_store_con
+            delivery_store = owner_store.delivery_state_store(
+                connection_router.peer_store
+            )
+            if delivery_store is not None:
+                event_cache.delivery_tracker = DeliveryTracker(delivery_store)
         return cls(
-            event_cache=DataSiteOwnerEventCache.from_config(config.cache_config),
+            event_cache=event_cache,
             write_files=config.write_files,
             persist_owner_state=config.persist_owner_state,
             connection_router=connection_router,
@@ -291,18 +300,19 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
             # version of a file the owner changed is refused as outdated.
             if recompute_hashes:
                 self._record_local_changes()
+            processed = []
             for peer_email in peer_emails:
-                self._pull_proposals(peer_email)
+                processed.extend(self._pull_proposals(peer_email))
             # The owner's log goes out before any peer gets a change.
-            self.save_owner_state()
+            if self.save_owner_state() and processed:
+                self.connection_router.mark_all_processed(processed)
             self.deliver_file_changes(peer_emails)
         finally:
             if self.persist_owner_state:
                 self._save_rolling_state()
 
-    def _pull_proposals(self, peer_email: str) -> None:
-        """Apply every proposed change waiting from ``peer_email``, then archive
-        them all in one go.
+    def _pull_proposals(self, peer_email: str) -> list[RawMessage]:
+        """Apply proposals from ``peer_email`` and return their acknowledgment handles.
 
         A proposal that cannot be read or applied is archived with a warning,
         so it never holds back the ones after it. Proposals stay in the inbox
@@ -311,6 +321,7 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
         changes.
         """
         proposed_count = 0
+        processed = []
         try:
             received = self.connection_router.owner_receive_proposed_messages(
                 peer_email
@@ -318,13 +329,16 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
             for raw, message in received:
                 if self._apply_proposed_message(raw, message):
                     proposed_count += len(message.proposed_file_changes)
-            self.connection_router.mark_all_processed([r for r, _ in received])
+                # Archiving needs the identity and handle. Release ciphertext
+                # before reading proposals from the next researcher.
+                processed.append(raw.model_copy(update={"data": b""}))
         except SyftPeerNotReadyError as e:
             warnings.warn(f"Messages from {peer_email} stay in the inbox: {e}")
         except Exception as e:
             logger.error(f"Proposed changes from {peer_email} failed: {e!r}")
         if proposed_count:
             print(f"Received {proposed_count} proposed change(s) from {peer_email}")
+        return processed
 
     def download_events_message_by_id_with_connection(
         self, events_message_id: str
@@ -909,18 +923,25 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
             self.syftbox_events_queue.put(events_message)
         self._add_events_to_rolling_state(events_message)
 
-    def save_owner_state(self):
-        """Write the owner's event log, and upload and save its rolling state."""
-        # TODO: make this atomic
+    def save_owner_state(self) -> bool:
+        """Save the owner's state and report whether proposals can be acknowledged."""
         while not self.syftbox_events_queue.empty():
             file_change_events_message = self.syftbox_events_queue.get()
-            self.connection_router.owner_write_events_message_to_syftbox(
-                file_change_events_message
-            )
+            try:
+                self.connection_router.owner_write_events_message_to_syftbox(
+                    file_change_events_message
+                )
+            except Exception:
+                self.syftbox_events_queue.put(file_change_events_message)
+                raise
         if self.persist_owner_state:
             self._upload_rolling_state_if_due()
             # Also outside sync(), whose start reloads the rolling state from disk.
             self._save_rolling_state()
+        return (
+            self._events_since_rolling_state_upload
+            < DEFAULT_ROLLING_STATE_UPLOAD_THRESHOLD
+        )
 
     def _send_outbox_messages(self) -> None:
         """Send the queued messages, and record each sent one in its peer's view.

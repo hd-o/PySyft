@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Optional
 from uuid import uuid4
@@ -13,7 +14,9 @@ import yaml
 from pydantic import BaseModel, ConfigDict
 from syft_migration import ProtocolSchema
 
+from syft.sync.connections.base_connection import FileCollection
 from syft.sync.connections.protocols import Connections
+from syft.sync.file_utils import compute_file_hashes
 from syft.sync.syftbox_manager import SyftboxManager
 from syft.sync.peers.peer import Peer
 from syft.sync.utils.waiting import DEFAULT_POLL_INTERVAL, DEFAULT_WAIT_TIMEOUT
@@ -333,6 +336,10 @@ class SyftRDSClient(BaseModel):
     def reject_peer_request(self, *args: Any, **kwargs: Any) -> Any:
         return self.sync_engine.reject_peer_request(*args, **kwargs)
 
+    def revoke_peer(self, email: str) -> None:
+        """Revoke an approved S3 peer and withdraw its collection grants."""
+        self.sync_engine.revoke_peer(email)
+
     def load_peers(self, *args: Any, **kwargs: Any) -> Any:
         return self.sync_engine.load_peers(*args, **kwargs)
 
@@ -386,32 +393,25 @@ class SyftRDSClient(BaseModel):
                 )
 
     def _share_any_datasets_with_peer(self, peer_email: str) -> None:
-        """Share all datasets tagged 'any' with a specific peer.
+        """Grant the approved peer each dataset the owner currently shares with any peer.
 
-        Google Drive "anyone with link" files are not discoverable via search,
-        so explicit user sharing is added. Reads the cache populated during
-        ``pull_initial_state()`` in the nested DatasiteOwnerSyncer.
-
-        An "any" dataset holds the layouts its audience read at create time, so
-        a peer approved later may read none of them. Its layout is materialized
-        first, because a grant on a collection the peer cannot list reaches
-        nobody. The new layout is then marked "any" like the rest of the tag,
-        so the next peer finds it in the cache instead of a fresh listing.
+        A name can be reused after deletion. Read the current grant from the
+        backend before sharing, including when the owner just restarted.
         """
-        cached = self.sync_engine.datasite_owner_syncer.any_shared_collections
-        # The cache holds one entry for each layout, so the backfill is keyed on
-        # the tag and runs once for each dataset.
-        for tag in dict.fromkeys(tag for _, tag, _ in cached):
+        published = self.sync_engine._connection_router.owner_list_all_collections_with_permissions(
+            DATASET_COLLECTION_PREFIX
+        )
+        layouts_by_tag: dict[str, list[FileCollection]] = defaultdict(list)
+        for collection in published:
+            layouts_by_tag[collection.tag].append(collection)
+        for tag, layouts in layouts_by_tag.items():
+            if not any(collection.has_any_permission for collection in layouts):
+                continue
             try:
-                self._ensure_dataset_layouts_for(
-                    tag,
-                    [peer_email],
-                    {self._protocol_of(c) for c in self._mock_collections_for(tag)},
-                )
-                # Listed again, not read from the cache: a layout materialized
-                # just now is not in the cache yet, and it is the one this peer
-                # reads.
-                for collection in self._mock_collections_for(tag):
+                versions = {self._protocol_of(c) for c in layouts}
+                if self._ensure_dataset_layouts_for(tag, [peer_email], versions):
+                    layouts = self._mock_collections_for(tag)
+                for collection in layouts:
                     wire_prefix = MOCK_DATASET_SPEC.wire_prefix(collection.variant)
                     if not collection.has_any_permission:
                         self.sync_engine.tag_collection_as_any(
@@ -820,12 +820,26 @@ class SyftRDSClient(BaseModel):
         upload_private: bool = False,
         sync=True,
     ):
+        """Create a local dataset and publish its mock files to the selected users.
+
+        Private files stay on the owner's machine by default. Drive also
+        supports an explicit private backup with ``upload_private=True``.
+        """
         if self.dataset_manager is None:
             raise ValueError("Dataset manager is not set")
 
         # Only DO can create datasets
         if not self.has_do_role:
             raise ValueError("Only dataset owners can create datasets")
+
+        if upload_private:
+            collections = (
+                self.sync_engine._connection_router.connections.collections_con
+            )
+            private_prefix = PRIVATE_DATASET_SPEC.wire_prefix(
+                dataset_variant(DATASET_PROTOCOL_VERSION)
+            )
+            collections.validate_upload(private_prefix)
 
         # Convert None to empty list
         if users is None:
@@ -863,11 +877,9 @@ class SyftRDSClient(BaseModel):
             # up with it, because the metadata of that copy points at it.
             for protocol_version in sorted(created, key=int):
                 copy = created[protocol_version]
-                mock_folder_ids.append(self._upload_dataset_to_collection(copy, users))
+                self._upload_dataset_to_collection(copy, users, mock_folder_ids)
                 if upload_private:
-                    private_folder_id = self._upload_private_dataset_to_collection(copy)
-                    if private_folder_id is not None:
-                        private_folder_ids.append(private_folder_id)
+                    self._upload_private_dataset_to_collection(copy, private_folder_ids)
 
             if sync:
                 self.sync()
@@ -897,7 +909,7 @@ class SyftRDSClient(BaseModel):
                 self.sync_engine.delete_file_by_id(private_folder_id)
             except Exception:
                 logger.warning(
-                    "Cleanup: failed to delete private GDrive folder %s",
+                    "Cleanup: failed to delete private collection %s",
                     private_folder_id,
                 )
 
@@ -906,7 +918,7 @@ class SyftRDSClient(BaseModel):
                 self.sync_engine.delete_file_by_id(mock_folder_id)
             except Exception:
                 logger.warning(
-                    "Cleanup: failed to delete mock GDrive folder %s",
+                    "Cleanup: failed to delete mock collection %s",
                     mock_folder_id,
                 )
 
@@ -920,18 +932,22 @@ class SyftRDSClient(BaseModel):
                 )
 
     def _create_and_upload_collection(
-        self, prefix: str, tag: str, files: dict[str, bytes]
+        self,
+        prefix: str,
+        tag: str,
+        files: dict[str, bytes],
+        created_folders: list[str] | None,
     ) -> tuple[str, str]:
         """Create a hash-named collection folder and upload its files.
 
         Returns ``(folder_id, content_hash)``.
         """
-        from syft.sync.connections.drive.drive_collections import CollectionFolder
-
-        content_hash = CollectionFolder.compute_hash(files)
+        content_hash = compute_file_hashes(files)
         folder_id = self.sync_engine.create_collection_folder(
             prefix, tag=tag, content_hash=content_hash
         )
+        if created_folders is not None:
+            created_folders.append(folder_id)
         self.sync_engine.upload_collection_files(prefix, tag, content_hash, files)
         return folder_id, content_hash
 
@@ -976,7 +992,9 @@ class SyftRDSClient(BaseModel):
                 users = [users]
             self.sync_engine.share_collection(wire_prefix, tag, content_hash, users)
 
-    def _upload_dataset_to_collection(self, dataset, users: list[str] | str) -> str:
+    def _upload_dataset_to_collection(
+        self, dataset, users: list[str] | str, created_folders: list[str] | None = None
+    ) -> str:
         """Upload one protocol copy of a dataset. Returns the folder ID.
 
         Each copy gets its own collection, named for its layout, so a peer picks
@@ -986,12 +1004,14 @@ class SyftRDSClient(BaseModel):
         wire_prefix = MOCK_DATASET_SPEC.wire_prefix(variant)
         files = self._collect_mock_files(dataset)
         folder_id, content_hash = self._create_and_upload_collection(
-            wire_prefix, dataset.name, files
+            wire_prefix, dataset.name, files, created_folders
         )
         self._share_dataset_collection(wire_prefix, dataset.name, content_hash, users)
         return folder_id
 
-    def _upload_private_dataset_to_collection(self, dataset) -> str | None:
+    def _upload_private_dataset_to_collection(
+        self, dataset, created_folders: list[str] | None = None
+    ) -> str | None:
         """Upload the private files of one protocol copy to an owner-only collection.
 
         The copies hold separate private directories, so one upload of the newest
@@ -1012,7 +1032,10 @@ class SyftRDSClient(BaseModel):
         # Private collection: no sharing step.
         variant = dataset_variant(dataset.protocol_version)
         folder_id, _ = self._create_and_upload_collection(
-            PRIVATE_DATASET_SPEC.wire_prefix(variant), collection_tag, files
+            PRIVATE_DATASET_SPEC.wire_prefix(variant),
+            collection_tag,
+            files,
+            created_folders,
         )
         return folder_id
 

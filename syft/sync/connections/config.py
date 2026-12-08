@@ -6,18 +6,22 @@ from pydantic import BaseModel
 
 from syft.sync.connections.base_connection import ConnectionConfig
 from syft.sync.connections.protocols import CONNECTION_FIELDS
+from syft.sync.connections.drive.grdrive_config import GdriveConnectionConfig
+from syft.sync.connections.s3.config import S3ConnectionConfig
+
+StorageConfig = S3ConnectionConfig | GdriveConnectionConfig | ConnectionConfig
 
 
 class ConnectionRouterConfig(BaseModel):
     """The login each connection of the router uses.
     ``SyftboxManager.from_config`` builds the ``Connections`` from it; only one
-    Google Drive login for every connection is built so far."""
+    storage configuration is supported across its five connections."""
 
-    p2p_con: ConnectionConfig
-    owner_store_con: ConnectionConfig
-    watcher_store_con: ConnectionConfig
-    collections_con: ConnectionConfig
-    peering_con: ConnectionConfig
+    p2p_con: StorageConfig
+    owner_store_con: StorageConfig
+    watcher_store_con: StorageConfig
+    collections_con: StorageConfig
+    peering_con: StorageConfig
 
     @classmethod
     def one_connection(cls, connection_config: ConnectionConfig) -> Self:

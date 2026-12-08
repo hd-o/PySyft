@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +35,7 @@ from syft.sync.sync.constants import (
     WATCHER_CHECKPOINT_STATE_DIR,
 )
 from syft.sync.utils.file_content import content_bytes
+from syft.sync.utils.syftbox_utils import create_event_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -305,6 +307,27 @@ class DataSiteWatcherCache(BaseModel):
             self._apply_event(event)
             if self.persist_watcher_state:
                 self._rolling_state_local(peer_email).add_event(event)
+
+    def delete_mirrored_files(self, peer: str) -> None:
+        """Apply a signed datasite closure to the paths this watcher received from it."""
+        if not self.has_peer_state(peer):
+            self.init_peer_states([peer])
+        now = create_event_timestamp()
+        received_paths = [
+            Path(path) for path in self.file_hashes if Path(path).is_relative_to(peer)
+        ]
+        for path in received_paths:
+            deletion = FileChangeEvent(
+                id=uuid4(),
+                datasite_email=peer,
+                path_in_datasite=path.relative_to(peer),
+                is_deleted=True,
+                submitted_timestamp=now,
+                timestamp=now,
+            )
+            self.apply_event_message(FileChangeEventsMessage(events=[deletion]), peer)
+        if self.persist_watcher_state:
+            self._save_checkpoint_state(peer)
 
     def _write_denied(self, event: FileChangeEvent) -> bool:
         """Whether ``event`` changes or deletes a file that this cache already

@@ -21,6 +21,7 @@ from syft.sync.peers.peer_store import (
     resolve_encryption_policy,
 )
 from syft.sync.connections.exceptions import ConnectionUnavailableError
+from syft.sync.connections.s3.peering import S3PeeringConnection
 from syft.sync.utils.print_utils import (
     print_peer_already_connected,
     print_peer_connection_established,
@@ -171,6 +172,12 @@ class PeerManager(BaseModel):
     def clear_caches(self) -> None:
         """Clear the caches."""
         self.peer_store.clear_caches()
+
+    @property
+    def authenticated_peering(self) -> S3PeeringConnection | None:
+        """The connection that exchanges signed approval decisions, when available."""
+        peering = self.connection_router.connections.peering_con
+        return peering if isinstance(peering, S3PeeringConnection) else None
 
     @property
     def approved_peers(self) -> List[Peer]:
@@ -525,6 +532,11 @@ class PeerManager(BaseModel):
         - If peer is REQUESTED_BY_ME or ACCEPTED, skips (unless force=True).
         - If no existing peer, creates folders and marks REQUESTED_BY_ME.
         """
+        peering = self.authenticated_peering
+        if peering is not None:
+            peering.open_channels(peer_email)
+            self.share_peer_info_with_peer(peer_email)
+            return
         existing_peer_obj = self.get_cached_peer(peer_email)
         if self._return_early(existing_peer_obj, peer_email, force, verbose):
             return
@@ -626,6 +638,14 @@ class PeerManager(BaseModel):
         """
         if not self.has_do_role and not self.has_ds_role:
             raise ValueError("Client has no role. Set has_do_role or has_ds_role.")
+
+        if self.authenticated_peering is not None:
+            peers = self.connection_router.get_all_peers_from_json(force_download)
+            self.peer_store.replace_authenticated_peers(peers)
+            self.load_peer_infos_parallel(
+                [peer.email for peer in peers if peer.is_approved]
+            )
+            return
 
         self.connection_router.update_cache_from_changes_feed()
         json_peers = self.connection_router.get_all_peers_from_json(
@@ -834,6 +854,12 @@ class PeerManager(BaseModel):
         """
         email = email_or_peer if isinstance(email_or_peer, str) else email_or_peer.email
 
+        peering = self.authenticated_peering
+        if peering is not None:
+            peering.approve_request(email)
+            self.share_peer_info_with_peer(email)
+            return
+
         peer = self.get_cached_peer(email)
         if peer and peer.is_approved:
             if verbose:
@@ -858,6 +884,11 @@ class PeerManager(BaseModel):
     def reject_peer_request(self, email_or_peer: str | Peer):
         """Reject a pending peer request."""
         email = email_or_peer if isinstance(email_or_peer, str) else email_or_peer.email
+
+        peering = self.authenticated_peering
+        if peering is not None:
+            peering.reject_request(email)
+            return
 
         peer = self.get_cached_peer(email)
         if not peer or not peer.is_requested_by_peer:

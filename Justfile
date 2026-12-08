@@ -62,6 +62,10 @@ test-unit-fast:
     uv run pytest ./tests/unit --ignore=tests/unit/syft_bg/test_email_auto_approve_flow.py --ignore=tests/unit/syft_bg/test_email_approval_flow.py --ignore=tests/unit/test_sync_file_lock.py -k "not (test_jobs or job_flow_with_dataset)"
 
 
+# S3 contracts and the public researcher/owner job against simulated AWS.
+test-aws:
+    uv run --locked --extra aws --group aws-test pytest -n auto tests/unit/test_s3_*.py tests/aws --deselect 'tests/aws/test_s3_collaboration.py::test_s3_job_and_cold_restart[live]'
+
 test-integration-mock-mode:
     #!/bin/bash
     INTEGRATION_TEST_MOCK_MODE=true uv run pytest -n auto ./tests/integration/with_unit_coverage
