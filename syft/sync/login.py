@@ -9,6 +9,14 @@ from syft.sync.utils.print_utils import (
     print_client_connecting,
 )
 from syft.sync.utils.syftbox_utils import get_email_colab, lowercase_email
+from syft.sync.connections.s3.config import (
+    GoogleBinding,
+    Participant,
+    S3ConnectionConfig,
+)
+from syft.sync.version.local_version import read_local_version
+from syft.sync.version.version_info import VersionInfo
+from syft.version import VERSION_FILE_NAME
 from syft.sync.config.config import settings
 from syft.sync.login_utils import handle_potential_version_mismatches_on_login
 
@@ -38,6 +46,26 @@ def _init_client_login(
     sync does all of that at once, so this function reports whether one runs.
     """
     _verify_token_matches_email(client)
+    peering = client.peer_manager.authenticated_peering
+    if peering is not None:
+        local_version = read_local_version(client.syftbox_folder)
+        if (
+            local_version is None
+            and (client.syftbox_folder / VERSION_FILE_NAME).exists()
+        ):
+            raise ValueError(
+                "The local S3 datasite was written by an unsupported Syft release"
+            )
+        remote_info = peering.read_own_peer_info()
+        remote_version = remote_info.version_info if remote_info else None
+        current = VersionInfo.current()
+        if any(
+            not current.is_compatible_with(version, compatible_if_unknown=True)
+            for version in (local_version, remote_version)
+        ):
+            raise ValueError(
+                "The S3 datasite requires a compatible Syft client version"
+            )
     print_client_connecting(client.email)
     # Write the version file on both sides. A local-only write leaves the remote
     # file at the version that first created it. Two things then break: the
@@ -94,6 +122,23 @@ def _resolve_login_params(
     return lowercase_email(email), token_path
 
 
+def _resolve_storage_login(
+    participant: Participant | None,
+    token_path: str | Path | None,
+    storage: S3ConnectionConfig | None,
+) -> tuple[str, str | Path | None]:
+    """Authenticate using the chosen transport's local identity configuration."""
+    if storage is not None:
+        if token_path is not None:
+            raise ValueError("A Google token cannot be used with S3 storage")
+        if participant is None:
+            raise ValueError("An enrolled participant is required for S3 login")
+        return storage.load_roster().resolve(participant).id, None
+    if isinstance(participant, dict):
+        participant = GoogleBinding.model_validate(participant).id
+    return _resolve_login_params(participant, token_path)
+
+
 def _import_key_file(
     key_file: str | Path | None, syftbox_folder: Path, email: str
 ) -> None:
@@ -108,7 +153,7 @@ def _import_key_file(
 
 
 def login(
-    email: str | None = None,
+    email: Participant | None = None,
     sync: bool = True,
     load_peers: bool = True,
     token_path: str | Path | None = None,
@@ -116,6 +161,8 @@ def login(
     | None = None,  # None: value is determined by the role
     encryption: bool | None = None,  # True: required; None: the datasite's policy
     key_file: str | Path | None = None,  # crypto_keys.json of an earlier session
+    *,
+    storage: S3ConnectionConfig | None = None,
 ):
     return login_ds(
         email,
@@ -125,11 +172,12 @@ def login(
         skip_peer_on_patch_version_diff=skip_peer_on_patch_version_diff,
         encryption=encryption,
         key_file=key_file,
+        storage=storage,
     )
 
 
 def login_ds(
-    email: str | None = None,
+    email: Participant | None = None,
     sync: bool = True,
     load_peers: bool = True,
     token_path: str | Path | None = None,
@@ -137,11 +185,14 @@ def login_ds(
     | None = None,  # None: value is determined by the role
     encryption: bool | None = None,  # True: required; None: the datasite's policy
     key_file: str | Path | None = None,  # crypto_keys.json of an earlier session
+    *,
+    storage: S3ConnectionConfig | None = None,
 ):
     env = check_env()
-    email, token_path = _resolve_login_params(email, token_path)
-
-    repair_pending = handle_potential_version_mismatches_on_login(email, token_path)
+    email, token_path = _resolve_storage_login(email, token_path, storage)
+    repair_pending = storage is None and handle_potential_version_mismatches_on_login(
+        email, token_path
+    )
 
     if env == Environment.COLAB:
         config = SyftboxManagerConfig.for_colab(
@@ -149,6 +200,7 @@ def login_ds(
             has_ds_role=True,
             skip_peer_on_patch_version_diff=skip_peer_on_patch_version_diff,
             encryption=encryption,
+            storage=storage,
         )
     else:
         config = SyftboxManagerConfig.for_jupyter(
@@ -157,6 +209,7 @@ def login_ds(
             token_path=Path(token_path) if token_path is not None else None,
             skip_peer_on_patch_version_diff=skip_peer_on_patch_version_diff,
             encryption=encryption,
+            storage=storage,
         )
     _import_key_file(key_file, config.syftbox_folder, email)
     client = SyftboxManager.from_config(config)
@@ -165,7 +218,7 @@ def login_ds(
 
 
 def login_do(
-    email: str | None = None,
+    email: Participant | None = None,
     sync: bool = True,
     load_peers: bool = True,
     token_path: str | Path | None = None,
@@ -173,11 +226,14 @@ def login_do(
     | None = None,  # None: value is determined by the role
     encryption: bool | None = None,  # True: required; None: the datasite's policy
     key_file: str | Path | None = None,  # crypto_keys.json of an earlier session
+    *,
+    storage: S3ConnectionConfig | None = None,
 ):
     env = check_env()
-    email, token_path = _resolve_login_params(email, token_path)
-
-    repair_pending = handle_potential_version_mismatches_on_login(email, token_path)
+    email, token_path = _resolve_storage_login(email, token_path, storage)
+    repair_pending = storage is None and handle_potential_version_mismatches_on_login(
+        email, token_path
+    )
 
     if env == Environment.COLAB:
         config = SyftboxManagerConfig.for_colab(
@@ -185,6 +241,7 @@ def login_do(
             has_do_role=True,
             skip_peer_on_patch_version_diff=skip_peer_on_patch_version_diff,
             encryption=encryption,
+            storage=storage,
         )
     else:
         config = SyftboxManagerConfig.for_jupyter(
@@ -193,6 +250,7 @@ def login_do(
             token_path=Path(token_path) if token_path is not None else None,
             skip_peer_on_patch_version_diff=skip_peer_on_patch_version_diff,
             encryption=encryption,
+            storage=storage,
         )
     _import_key_file(key_file, config.syftbox_folder, email)
     client = SyftboxManager.from_config(config)

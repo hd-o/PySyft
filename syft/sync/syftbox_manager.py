@@ -61,6 +61,12 @@ from syft.sync.utils.syftbox_utils import (
     random_syftbox_folder_for_testing,
 )
 from syft.sync.peers.peer_store import PeerStore
+from syft.sync.connections.s3.config import (
+    GoogleBinding,
+    Participant,
+    S3ConnectionConfig,
+)
+from syft.sync.connections.s3.factory import s3_connections
 from syft.sync.connections.config import ConnectionRouterConfig
 from syft.sync.platforms.gdrive_files_platform import GdriveFilesPlatform
 from syft.sync.connections.protocols import Connections
@@ -130,13 +136,6 @@ def default_collection_variants(
     return [layout.variant for layout in spec.layouts]
 
 
-def _peer_email_of(email_or_peer: str | Peer) -> str:
-    """The email of ``email_or_peer``, in lowercase as a typed email may not be."""
-    if isinstance(email_or_peer, Peer):
-        return email_or_peer.email
-    return lowercase_email(email_or_peer)
-
-
 class SyftboxManagerConfig(BaseModel):
     email: str
     syftbox_folder: Path
@@ -178,6 +177,7 @@ class SyftboxManagerConfig(BaseModel):
         ] = None,  # None: value is determined by the role
         force_ignore_peer_version: bool = False,
         collection_specs: list["CollectionSyncSpec"] | None = None,
+        storage: S3ConnectionConfig | None = None,
     ):
         if not has_ds_role and not has_do_role:
             raise ValueError("At least one of has_ds_role or has_do_role must be True")
@@ -189,13 +189,20 @@ class SyftboxManagerConfig(BaseModel):
 
         email = lowercase_email(email)
         syftbox_folder = get_colab_default_syftbox_folder(email)
+        if storage is not None:
+            if encryption is False:
+                raise ValueError("Application encryption is required for S3 storage")
+            encryption = True
+            syftbox_folder = (
+                syftbox_folder.parent / f"SyftBox_s3_{storage.bucket}_{email}"
+            )
         use_in_memory_cache = False
         collections_folder = default_collections_folder(
             syftbox_folder, email, collection_specs
         )
         collection_variants = default_collection_variants(collection_specs)
         connection_router_config = ConnectionRouterConfig.one_connection(
-            GdriveConnectionConfig(email=email, token_path=None)
+            storage or GdriveConnectionConfig(email=email, token_path=None)
         )
         datasite_owner_syncer_config = DatasiteOwnerSyncerConfig(
             email=email,
@@ -261,6 +268,7 @@ class SyftboxManagerConfig(BaseModel):
         ] = None,  # None: value is determined by the role
         force_ignore_peer_version: bool = False,
         collection_specs: list["CollectionSyncSpec"] | None = None,
+        storage: S3ConnectionConfig | None = None,
     ):
         if not has_ds_role and not has_do_role:
             raise ValueError("At least one of has_ds_role or has_do_role must be True")
@@ -273,13 +281,20 @@ class SyftboxManagerConfig(BaseModel):
 
         email = lowercase_email(email)
         syftbox_folder = get_jupyter_default_syftbox_folder(email)
+        if storage is not None:
+            if encryption is False:
+                raise ValueError("Application encryption is required for S3 storage")
+            encryption = True
+            syftbox_folder = (
+                syftbox_folder.parent / f"SyftBox_s3_{storage.bucket}_{email}"
+            )
         collections_folder = default_collections_folder(
             syftbox_folder, email, collection_specs
         )
         collection_variants = default_collection_variants(collection_specs)
 
         connection_router_config = ConnectionRouterConfig.one_connection(
-            GdriveConnectionConfig(email=email, token_path=token_path)
+            storage or GdriveConnectionConfig(email=email, token_path=token_path)
         )
         datasite_owner_syncer_config = DatasiteOwnerSyncerConfig(
             email=email,
@@ -514,6 +529,7 @@ class SyftboxManager(BaseModelCallbackMixin):
         "load_peers",
         "approve_peer_request",
         "reject_peer_request",
+        "revoke_peer",
         "validate_peer_ready",
         "wait_until_peered",
         "sync",
@@ -576,7 +592,7 @@ class SyftboxManager(BaseModelCallbackMixin):
             config.peer_manager_config, email=config.email
         )
         if connections is None:
-            connections = cls._connections_from_config(config)
+            connections = cls._connections_from_config(config, peer_store)
         connection_router = ConnectionRouter(
             connections=connections, peer_store=peer_store
         )
@@ -617,7 +633,9 @@ class SyftboxManager(BaseModelCallbackMixin):
         return manager_res
 
     @staticmethod
-    def _connections_from_config(config: SyftboxManagerConfig) -> Connections:
+    def _connections_from_config(
+        config: SyftboxManagerConfig, peer_store: PeerStore
+    ) -> Connections:
         connection_router_config = config.connection_router_config
         if connection_router_config is None:
             raise ValueError(
@@ -625,12 +643,21 @@ class SyftboxManager(BaseModelCallbackMixin):
                 "or pass connections to SyftboxManager.from_config"
             )
         drive_config = connection_router_config.p2p_con
+        if (
+            isinstance(drive_config, S3ConnectionConfig)
+            and connection_router_config.uses_one_connection()
+        ):
+            return s3_connections(
+                drive_config,
+                peer_store,
+                config.datasite_owner_syncer_config.collection_specs,
+            )
         if not (
             isinstance(drive_config, GdriveConnectionConfig)
             and connection_router_config.uses_one_connection()
         ):
             raise NotImplementedError(
-                "Only one Google Drive login for every connection is built so far"
+                "Provide one Google Drive login or one S3 configuration for every connection"
             )
         cached_client = DriveCachedClient.from_config(drive_config)
         return SyftboxManager._drive_connections(cached_client)
@@ -1013,22 +1040,36 @@ class SyftboxManager(BaseModelCallbackMixin):
         # (incl. syft_client_install_source).
         ds_manager.load_peers()
 
+    def _peer_email_of(self, participant: Participant | Peer) -> str:
+        """Resolve the provider binding while retaining the email as the peer key."""
+        if isinstance(participant, Peer):
+            return participant.email
+        peering = self.peer_manager.authenticated_peering
+        if peering is not None:
+            return peering.roster.resolve(participant).id
+        if isinstance(participant, dict):
+            return GoogleBinding.model_validate(participant).id
+        return lowercase_email(participant)
+
     def add_peer(
         self,
-        peer_email: str,
+        peer_email: Participant,
         force: bool = False,
         verbose: bool = True,
         sync: bool = True,
     ):
         """Add a peer. Delegates to PeerManager, then sets up the watcher state
         of each new syncable peer."""
-        peer_email = lowercase_email(peer_email)
+        peer_email = self._peer_email_of(peer_email)
         self.peer_manager.add_peer(peer_email, force=force, verbose=verbose)
-        if self.has_ds_role:
-            self._init_new_watcher_peer_states()
-        self._emit_peers_loaded()
-        if self.has_do_role:
-            self._post_approve_peer_do(peer_email)
+        if self.peer_manager.authenticated_peering is not None:
+            self.load_peers()
+        else:
+            if self.has_ds_role:
+                self._init_new_watcher_peer_states()
+            self._emit_peers_loaded()
+            if self.has_do_role:
+                self._post_approve_peer_do(peer_email)
         if sync:
             self.sync()
 
@@ -1170,7 +1211,30 @@ class SyftboxManager(BaseModelCallbackMixin):
             force_download: If True, re-fetch SYFT_peers.json from Drive
                 instead of using the cached copy.
         """
-        cast(PeerManager, self.peer_manager).load_peers(force_download=force_download)
+        peering = self.peer_manager.authenticated_peering
+        if peering is not None:
+            previously_approved = {p.email for p in self.peer_manager.approved_peers}
+            self.peer_manager.load_peers(force_download=force_download)
+            if self.has_ds_role:
+                for email in peering.deleted_datasites:
+                    self.datasite_watcher_syncer.datasite_watcher_cache.delete_mirrored_files(
+                        email
+                    )
+                    peering.mark_mirror_deleted(email)
+            if self.has_do_role:
+                for email in peering.revoked_with_grants:
+                    self._connection_router.connections.collections_con.delete_revoked_files(
+                        email
+                    )
+                    self.datasite_owner_syncer.event_cache.delivery_tracker.reset(email)
+                    peering.mark_grants_withdrawn(email)
+                for peer in self.peer_manager.approved_peers:
+                    if peer.email not in previously_approved:
+                        self._post_approve_peer_do(peer.email)
+        else:
+            cast(PeerManager, self.peer_manager).load_peers(
+                force_download=force_download
+            )
         if self.has_ds_role:
             self._init_new_watcher_peer_states()
         self._emit_peers_loaded()
@@ -1193,16 +1257,19 @@ class SyftboxManager(BaseModelCallbackMixin):
 
     def approve_peer_request(
         self,
-        email_or_peer: str | Peer,
+        email_or_peer: Participant | Peer,
         verbose: bool = True,
         peer_must_exist: bool = True,
     ):
         """Approve a pending peer request. Delegates to PeerManager."""
-        peer_email = _peer_email_of(email_or_peer)
+        peer_email = self._peer_email_of(email_or_peer)
         self.peer_manager.approve_peer_request(
             peer_email, verbose=verbose, peer_must_exist=peer_must_exist
         )
-        self._post_approve_peer_do(peer_email)
+        if self.peer_manager.authenticated_peering is None:
+            self._post_approve_peer_do(peer_email)
+        else:
+            self.load_peers()
 
     def _post_approve_peer_do(self, email_or_peer: str | Peer):
         peer_email = (
@@ -1214,16 +1281,28 @@ class SyftboxManager(BaseModelCallbackMixin):
     def _emit_peers_loaded(self) -> None:
         self._emit("peers_loaded")
 
-    def reject_peer_request(self, email_or_peer: str | Peer):
+    def reject_peer_request(self, email_or_peer: Participant | Peer):
         """Reject a pending peer request. Delegates to PeerManager.
 
         The DO resets the peer's delivery view, so a later approval sends the
         peer every file it may read, and deletes the files it may no longer have.
         """
-        peer_email = _peer_email_of(email_or_peer)
+        peer_email = self._peer_email_of(email_or_peer)
+        peering = self.peer_manager.authenticated_peering
         self.peer_manager.reject_peer_request(peer_email)
+        if peering is not None:
+            self.load_peers()
         if self.has_do_role:
             self.datasite_owner_syncer.event_cache.delivery_tracker.reset(peer_email)
+
+    def revoke_peer(self, email_or_peer: Participant | Peer) -> None:
+        """Withdraw an approved S3 peer and its published collection grants."""
+        peer = self._peer_email_of(email_or_peer)
+        peering = self.peer_manager.authenticated_peering
+        if peering is None:
+            raise NotImplementedError("This transport has no peer revocation operation")
+        peering.revoke_peer(peer)
+        self.load_peers()
 
     def validate_peer_ready(self, peer_email: str) -> Peer:
         """Load the peers, then return ``peer_email`` if it is approved.
@@ -1356,12 +1435,19 @@ class SyftboxManager(BaseModelCallbackMixin):
         # Capture state before deletion (needed for broadcast)
         peer_emails = []
         file_hashes = {}
-        if broadcast_delete_events and self.has_do_role:
+        peering = self.peer_manager.authenticated_peering
+        notices = {}
+        if peering is not None:
+            if broadcast_delete_events and self.has_do_role:
+                notices = peering.prepare_deletion_notices()
+        elif broadcast_delete_events and self.has_do_role:
             peer_emails = [p.email for p in self.peer_manager.approved_peers]
             file_hashes = dict(self.datasite_owner_syncer.event_cache.file_hashes)
 
         start = time.time()
         deleted = self._connection_router.delete_all()
+        if peering is not None:
+            peering.finish_deletion(notices)
         if verbose:
             print(f"Deleted {deleted} files/folders in {time.time() - start:.2f}s")
 

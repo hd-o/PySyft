@@ -37,11 +37,11 @@ stopped before the send, stays in the plan of the next sync.
 
 Storage
 -------
-The views are kept on the owner's local disk only, also with
-``persist_owner_state``. An owner that loses its local state, file hashes
-included, sends every peer every file it may read once again. With
-``persist_owner_state``, the file hashes come back from Drive, so ``seed``
-starts the views from them.
+Drive keeps views on the owner's local disk. When the owner loses that disk
+and restores its hashes from Drive, ``seed`` starts the views from those hashes.
+With S3 and ``persist_owner_state``, the owner saves the confirmed views in
+its encrypted recovery state. Files without a confirmed delivery are sent
+on the next sync.
 """
 
 from abc import ABC, abstractmethod
@@ -82,7 +82,7 @@ class DeliveryPlan(BaseModel):
 
 
 class DeliveryStateStore(ABC):
-    """Where a ``DeliveryState`` is kept: a local file or memory."""
+    """Where a ``DeliveryState`` is kept."""
 
     @abstractmethod
     def load(self) -> DeliveryState:
@@ -99,6 +99,10 @@ class DeliveryStateStore(ABC):
     def locked(self) -> ContextManager[None]:
         """Keep other writers out from a ``load`` to the ``save`` that follows."""
         return nullcontext()
+
+    def clear(self) -> None:
+        """Forget the confirmed views of every peer."""
+        self.save(DeliveryState())
 
 
 class MemoryDeliveryStateStore(DeliveryStateStore):
@@ -164,7 +168,7 @@ class DeliveryTracker:
     def clear(self) -> None:
         """Forget the whole state: views and the seeded flag."""
         with self.store.locked():
-            self.store.save(DeliveryState())
+            self.store.clear()
 
     def reset(self, peer: str) -> None:
         """Set each path in ``peer``'s view to ``UNSENT_HASH``.

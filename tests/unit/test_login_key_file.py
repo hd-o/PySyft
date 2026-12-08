@@ -12,7 +12,8 @@ EMAIL = "do@openmined.org"
 
 
 @pytest.mark.parametrize("login", [syft_login.login_do, syft_login.login_ds])
-def test_login_restores_uploaded_key_file(tmp_path, monkeypatch, login):
+@pytest.mark.parametrize("identity", [EMAIL, {"id": EMAIL, "provider": "gcp"}])
+def test_login_restores_uploaded_key_file(tmp_path, monkeypatch, login, identity):
     uploaded = tmp_path / "upload" / "crypto_keys.json"
     earlier = PeerStore.create(email=EMAIL, keys_path=uploaded)
 
@@ -31,8 +32,12 @@ def test_login_restores_uploaded_key_file(tmp_path, monkeypatch, login):
         classmethod(lambda cls, config: configs.append(config) or MagicMock()),
     )
 
-    login(EMAIL, token_path=tmp_path / "token.json", key_file=uploaded)
+    login(identity, token_path=tmp_path / "token.json", key_file=uploaded)
 
+    assert (
+        configs[0].connection_router_config.p2p_con.token_path
+        == tmp_path / "token.json"
+    )
     keys_path = configs[0].peer_manager_config.crypto_keys_path
     restored = PeerStore.create(email=EMAIL, keys_path=keys_path)
     assert restored.get_public_bundle() == earlier.get_public_bundle()

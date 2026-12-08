@@ -19,6 +19,7 @@ if not _logger.handlers:
     _logger.setLevel(logging.INFO)
 
 from syft.version import SYFT_VERSION as __version__  # noqa: F401, E402
+from syft.sync.connections.s3.config import S3ConnectionConfig, prepare_s3_identity  # noqa: F401, E402
 from syft.sync.login import login_do, login_ds, login  # noqa: F401, E402
 from syft.sync.peers.exceptions import SyftPeerNotReadyError  # noqa: F401, E402
 from syft.utils import (  # noqa: F401, E402

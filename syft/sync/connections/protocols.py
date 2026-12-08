@@ -25,6 +25,8 @@ from syft.sync.connections.types import MessageKind, RawMessage, SendStatus
 
 if TYPE_CHECKING:
     from syft.sync.connections.base_connection import FileCollection
+    from syft.sync.peers.peer_store import PeerStore
+    from syft.sync.sync.delivery_tracker import DeliveryStateStore
     from syft.sync.version.peer_info import PeerInfo
 
 # How far before ``after`` a connection that can return processed messages
@@ -65,6 +67,12 @@ class P2PConnection(RouterConnection, ABC):
     # them, as in Drive's outbox, so the owner compacts the waiting ones. A live
     # link drops them on receipt.
     keeps_sent_messages: bool = False
+
+    def message_context(
+        self, sender: str, recipient: str, kind: MessageKind, msg_id: str
+    ) -> bytes:
+        """Mailbox identity to authenticate inside a message, empty for the original wire format."""
+        return b""
 
     @abstractmethod
     def send(
@@ -127,6 +135,10 @@ class OwnerStoreConnection(RouterConnection, ABC):
 
     Only the owner writes and reads it, and it is never shared.
     """
+
+    def delivery_state_store(self, peer_store: PeerStore) -> DeliveryStateStore | None:
+        """Storage for confirmed deliveries that can survive loss of the owner's disk."""
+        return None
 
     # -- event log -------------------------------------------------------------
     @abstractmethod
@@ -210,6 +222,10 @@ class WatcherStoreConnection(RouterConnection, ABC):
     survives a lost local disk such as a Colab runtime reset.
     """
 
+    def state_context(self, peer: str, kind: str) -> bytes:
+        """Bytes to authenticate alongside this owner's recovery state."""
+        return b""
+
     @abstractmethod
     def put_checkpoint(self, peer: str, data: bytes) -> None:
         """Store a snapshot of every file received from ``peer``; it replaces
@@ -240,6 +256,9 @@ class WatcherStoreConnection(RouterConnection, ABC):
 
 class CollectionsConnection(RouterConnection, ABC):
     """Sets of files a data owner shares with named readers (datasets)."""
+
+    def validate_upload(self, prefix: str) -> None:
+        """Raise if the backend cannot store a collection with this prefix."""
 
     @abstractmethod
     def create(self, prefix: str, tag: str, content_hash: str, owner_email: str) -> str:

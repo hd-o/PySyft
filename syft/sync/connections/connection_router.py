@@ -125,11 +125,27 @@ class ConnectionRouter(BaseModel):
             proposed_file_changes_message, recipient
         )
         data = proposed_file_changes_message.as_compressed_data()
-        data = self.peer_store.encrypt_if_needed(recipient, data)
         filename = proposed_file_changes_message.message_filename.as_string()
-        self.connections.p2p_con.send(
-            recipient, filename, data, MessageKind.PROPOSED_CHANGES
+        self._send_message(recipient, filename, data, MessageKind.PROPOSED_CHANGES)
+
+    def _send_message(
+        self, peer: str, name: str, data: bytes, kind: MessageKind
+    ) -> SendStatus:
+        connection = self.connections.p2p_con
+        context = connection.message_context(self.peer_store.email, peer, kind, name)
+        encrypted = self.peer_store.encrypt_if_needed(peer, context + data)
+        return connection.send(peer, name, encrypted, kind)
+
+    def _decrypt_message(self, raw: RawMessage) -> bytes:
+        data = self.peer_store.decrypt_and_verify_if_needed(raw.sender, raw.data)
+        context = self.connections.p2p_con.message_context(
+            raw.sender, self.peer_store.email, raw.kind, raw.msg_id
         )
+        if not data.startswith(context):
+            raise ValueError(
+                "The encrypted message does not match its mailbox identity"
+            )
+        return data[len(context) :]
 
     def owner_receive_proposed_messages(
         self, sender_email: str
@@ -161,9 +177,7 @@ class ConnectionRouter(BaseModel):
         """``raw`` verified, decrypted and decoded, or None when it cannot be
         read; that message is then marked processed with a warning."""
         try:
-            decrypted = self.peer_store.decrypt_and_verify_if_needed(
-                raw.sender, raw.data
-            )
+            decrypted = self._decrypt_message(raw)
             return ProposedFileChangesMessage.from_compressed_data(decrypted)
         except SyftPeerNotReadyError:
             raise
@@ -181,11 +195,8 @@ class ConnectionRouter(BaseModel):
     ) -> SendStatus:
         events_message = self._downgrade_for_peer(events_message, recipient_email)
         data = events_message.as_compressed_data()
-        data = self.peer_store.encrypt_if_needed(recipient_email, data)
         fname = events_message.message_filepath.as_string()
-        return self.connections.p2p_con.send(
-            recipient_email, fname, data, MessageKind.FILE_EVENTS
-        )
+        return self._send_message(recipient_email, fname, data, MessageKind.FILE_EVENTS)
 
     def watcher_receive_events_messages(
         self,
@@ -227,7 +238,7 @@ class ConnectionRouter(BaseModel):
             SyftPeerNotReadyError: when the peer is not set up yet.
         """
         try:
-            data = self.peer_store.decrypt_and_verify_if_needed(raw.sender, raw.data)
+            data = self._decrypt_message(raw)
             return FileChangeEventsMessage.from_compressed_data(data)
         except SyftPeerNotReadyError:
             raise
@@ -486,12 +497,12 @@ class ConnectionRouter(BaseModel):
         )
 
     def get_latest_checkpoint(self) -> Checkpoint | None:
-        """Download, decrypt, and deserialize the latest checkpoint."""
+        """Read the latest checkpoint. A failed signature or decryption stops restore."""
         raw = self.connections.owner_store_con.latest_checkpoint()
         if raw is None:
             return None
+        raw = self.peer_store.decrypt_and_verify_for_self_if_needed(raw)
         try:
-            raw = self.peer_store.decrypt_and_verify_for_self_if_needed(raw)
             return Checkpoint.from_compressed_data(raw)
         except Exception as e:
             logger.warning(f"Failed to load checkpoint: {e}")
@@ -528,12 +539,12 @@ class ConnectionRouter(BaseModel):
         )
 
     def get_all_incremental_checkpoints(self) -> List[IncrementalCheckpoint]:
-        """Download, decrypt, and deserialize all incremental checkpoints."""
+        """Read incremental checkpoints. A failed signature or decryption stops restore."""
         raw_list = self.connections.owner_store_con.all_incrementals()
         checkpoints = []
         for raw in raw_list:
+            raw = self.peer_store.decrypt_and_verify_for_self_if_needed(raw)
             try:
-                raw = self.peer_store.decrypt_and_verify_for_self_if_needed(raw)
                 cp = IncrementalCheckpoint.from_compressed_data(raw)
                 checkpoints.append(cp)
             except Exception as e:
@@ -566,12 +577,12 @@ class ConnectionRouter(BaseModel):
         )
 
     def get_rolling_state(self) -> RollingState | None:
-        """Download, decrypt, and deserialize rolling state."""
+        """Read rolling state. A failed signature or decryption stops restore."""
         raw = self.connections.owner_store_con.get_rolling_state()
         if raw is None:
             return None
+        raw = self.peer_store.decrypt_and_verify_for_self_if_needed(raw)
         try:
-            raw = self.peer_store.decrypt_and_verify_for_self_if_needed(raw)
             return RollingState.from_compressed_data(raw)
         except Exception as e:
             logger.warning(f"Failed to load rolling state: {e}")
@@ -588,10 +599,14 @@ class ConnectionRouter(BaseModel):
     def watcher_save_checkpoint(self, peer_email: str, checkpoint: Checkpoint) -> None:
         """Save the files received from ``peer_email``; it replaces the previous
         checkpoint."""
-        data = self.peer_store.encrypt_for_self_if_needed(
-            checkpoint.as_compressed_data()
+        store = self.connections.watcher_store_con
+        payload = (
+            store.state_context(peer_email, "checkpoint")
+            + checkpoint.as_compressed_data()
         )
-        self.connections.watcher_store_con.put_checkpoint(peer_email, data)
+        store.put_checkpoint(
+            peer_email, self.peer_store.encrypt_for_self_if_needed(payload)
+        )
 
     def watcher_load_checkpoint(self, peer_email: str) -> Checkpoint | None:
         """The saved checkpoint of ``peer_email``, or None if there is none.
@@ -613,10 +628,14 @@ class ConnectionRouter(BaseModel):
         """Save the changes received from ``peer_email`` since its checkpoint,
         and the ids of the messages received; it replaces the previous rolling
         state."""
-        data = self.peer_store.encrypt_for_self_if_needed(
-            rolling_state.as_compressed_data()
+        store = self.connections.watcher_store_con
+        payload = (
+            store.state_context(peer_email, "rolling")
+            + rolling_state.as_compressed_data()
         )
-        self.connections.watcher_store_con.put_rolling_state(peer_email, data)
+        store.put_rolling_state(
+            peer_email, self.peer_store.encrypt_for_self_if_needed(payload)
+        )
 
     def watcher_load_rolling_state(self, peer_email: str) -> RollingState | None:
         """The saved rolling state of ``peer_email``, or None if there is none.
@@ -629,7 +648,7 @@ class ConnectionRouter(BaseModel):
         if data is None:
             return None
         return RollingState.from_compressed_data(
-            self._decrypt_watcher_state(data, "rolling state", peer_email)
+            self._decrypt_watcher_state(data, "rolling", peer_email)
         )
 
     def watcher_peers_with_saved_state(self) -> list[str]:
@@ -643,9 +662,14 @@ class ConnectionRouter(BaseModel):
             ValueError: if this DS key cannot decrypt it.
         """
         try:
-            return self.peer_store.decrypt_and_verify_for_self_if_needed(data)
+            payload = self.peer_store.decrypt_and_verify_for_self_if_needed(data)
         except ValueError as e:
+            label = "rolling state" if kind == "rolling" else kind
             raise ValueError(
-                f"This DS key cannot decrypt the {kind} of {peer_email}. Log in "
+                f"This DS key cannot decrypt the {label} of {peer_email}. Log in "
                 "with the key_file of the key that saved it."
             ) from e
+        context = self.connections.watcher_store_con.state_context(peer_email, kind)
+        if not payload.startswith(context):
+            raise ValueError(f"Invalid storage location for the {kind} of {peer_email}")
+        return payload[len(context) :]

@@ -9,6 +9,7 @@ from syft_rds.login import login_do, login_ds
 # Generic sync-stack helpers re-exported so consumers that compose the RDS product
 # (e.g. syft-bg) have a single integration surface and need not import from
 # syft.sync internals directly.
+from syft.sync.connections.s3.config import S3ConnectionConfig, prepare_s3_identity
 from syft.sync.syftbox_manager import get_jupyter_default_syftbox_folder
 from syft.sync.utils.path_filters import is_normal_syncable_path
 from syft.sync.environments.environment import Environment
@@ -21,6 +22,8 @@ __all__ = [
     "UpgradeReport",
     "DatasetUpgrade",
     "SyftRDSClientConfig",
+    "S3ConnectionConfig",
+    "prepare_s3_identity",
     "login_do",
     "login_ds",
     "get_jupyter_default_syftbox_folder",

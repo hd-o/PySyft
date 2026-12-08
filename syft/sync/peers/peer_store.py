@@ -4,12 +4,15 @@ Holds peers, encryption keys, and the encryption policy of this client.
 Shared between PeerManager and all ConnectionRouter instances.
 """
 
+import base64
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, List, Optional
 
 import syft_crypto_python as syc
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 from syft_migration import ProtocolSchema
 
@@ -146,6 +149,10 @@ class PeerStore(BaseModel):
         default=EncryptionPolicy.OPTIONAL, frozen=True
     )
 
+    _authenticated_bundle: Callable[[str], dict | None] | None = PrivateAttr(
+        default=None
+    )
+
     _private_keys: syc.SyftPrivateKeys | None = PrivateAttr(default=None)
     _peers: List[Peer] = PrivateAttr(default_factory=list)
 
@@ -178,6 +185,8 @@ class PeerStore(BaseModel):
 
     @property
     def syncable_peers(self) -> List[Peer]:
+        if self._authenticated_bundle is not None:
+            return self.approved_peers
         return [p for p in self._peers if p.is_requested_by_me or p.is_approved]
 
     def get_cached_peer(self, email: str) -> Optional[Peer]:
@@ -295,6 +304,16 @@ class PeerStore(BaseModel):
     def add_peer(self, peer: Peer) -> None:
         self._peers.append(peer)
 
+    def use_authenticated_bundles(
+        self, read_bundle: Callable[[str], dict | None]
+    ) -> None:
+        """Check transport approval when selecting a peer key."""
+        self._authenticated_bundle = read_bundle
+
+    def replace_authenticated_peers(self, peers: list[Peer]) -> None:
+        """Replace an authenticated snapshot, dropping revoked keys."""
+        self._peers = peers
+
     def set_peers(self, peers: List[Peer]) -> None:
         """Replace the peers, keeping what this process learned of each."""
         previous = {p.email: p for p in self._peers}
@@ -343,6 +362,23 @@ class PeerStore(BaseModel):
 
     def _ensure_peer_bundle(self, email: str) -> dict:
         peer = self._ensure_peer(email)
+        if self._authenticated_bundle is not None:
+            try:
+                bundle = self._authenticated_bundle(email)
+            except Exception as error:
+                # Verification failed before examining the message. Keep it pending.
+                raise SyftPeerNotReadyError(
+                    email,
+                    f"Could not verify peer approval: {error}",
+                    "Check the trusted enrollment and retry the sync.",
+                ) from error
+            if not peer.is_approved or bundle is None:
+                raise SyftPeerNotReadyError(
+                    email,
+                    "Peer approval is incomplete.",
+                    "Wait for both peers to sync.",
+                )
+            return bundle
         if peer.public_encryption_bundle is None:
             cause, remedy = self._missing_bundle_reason(peer)
             raise SyftPeerNotReadyError(email, cause=cause, remedy=remedy)
@@ -381,6 +417,12 @@ class PeerStore(BaseModel):
         )
 
     # ========== Crypto methods ==========
+
+    def sign_peering_record(self, record: bytes) -> bytes:
+        """Sign a domain-separated S3 peering record with the datasite identity key."""
+        jwk = self._ensure_private_keys().to_jwks()["identity_key"]
+        key = base64.urlsafe_b64decode(jwk["d"] + "==")
+        return Ed25519PrivateKey.from_private_bytes(key).sign(record)
 
     def generate_keys(self) -> None:
         self._private_keys = syc.SyftRecoveryKey.generate().derive_keys()
