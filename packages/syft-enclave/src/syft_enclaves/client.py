@@ -357,6 +357,10 @@ class SyftEnclaveClient:
     def create_dataset(self, *args, **kwargs):
         return self._rds.create_dataset(*args, **kwargs)
 
+    def share_dataset(self, tag: str, users: list[str] | str) -> None:
+        """Grant mock dataset access to the named participants."""
+        self._rds.share_dataset(tag, users)
+
     def share_private_dataset(self, tag: str, enclave_email: str):
         self._rds.share_private_dataset(tag, enclave_email)
 
@@ -441,7 +445,21 @@ class SyftEnclaveClient:
             job,
             required_approvers=required,
             on_file_change=self._push_file,
+            approval_dir_for=self._approval_dir,
         )
+
+    def _approval_dir(self, review_dir: Path, guest: str) -> Path:
+        """Only a vote from the guest boot issuing this review can authorize its job."""
+        peering = self._rds.peer_manager.authenticated_peering
+        if peering is None or peering.nitro is None:
+            return review_dir
+        keys = peering.nitro
+        if guest == self.email and keys.own_boot:
+            return review_dir / "boots" / keys.own_boot
+        if guest in keys.policies:
+            # Before first attestation there is no boot subfolder to approve.
+            return review_dir / "boots" / (keys.last_attested_boot(guest) or "")
+        return review_dir
 
     def submit_python_job(
         self,
@@ -559,7 +577,9 @@ class SyftEnclaveClient:
         """
         review = job.job_review_path
         shared = {}
-        requests = logs_requested_by_all_parties(review, self.data_owners)
+        requests = logs_requested_by_all_parties(
+            self._approval_dir(review, self.email), self.data_owners
+        )
         for log_file, request in requests.items():
             name = write_log_head(review, log_file, request.n_chars)
             if name is not None:
@@ -637,6 +657,10 @@ class SyftEnclaveClient:
             raise TypeError(
                 f"Job '{job.name}' is not an enclave job, so it carries no "
                 f"read permissions. Approve it through the datasite client."
+            )
+        if not job.is_current_review:
+            raise PermissionError(
+                "The enclave boot changed. Sync and read the new job review."
             )
         return self._as_enclave_job(job)
 
@@ -787,7 +811,8 @@ class SyftEnclaveClient:
         """
         datasite_dir = self._rds.syftbox_folder / self._rds.email
         syncer = self._rds.sync_engine.datasite_owner_syncer
-        approval_files = [review_dir / enclave_approval_file_name(e) for e in do_emails]
+        approvals = self._approval_dir(review_dir, self.email)
+        approval_files = [approvals / enclave_approval_file_name(e) for e in do_emails]
         files_by_datasite_path = {
             f.relative_to(datasite_dir): f.read_bytes()
             for f in (*approval_files, review_dir / "state.yaml")
@@ -826,7 +851,10 @@ class SyftEnclaveClient:
                 party=do_email,
                 dataset=",".join(datasets.get(do_email, [])),
             )
-            approval.save_json(review_dir / enclave_approval_file_name(do_email))
+            approval.save_json(
+                self._approval_dir(review_dir, self.email)
+                / enclave_approval_file_name(do_email)
+            )
 
     def _set_job_permissions(
         self,
@@ -843,6 +871,7 @@ class SyftEnclaveClient:
         ctx = SyftPermContext(datasite=datasite)
         inbox_rel = job_manager.submission_dir(ref).relative_to(datasite)
         review_rel = job_manager.review_dir(ref).relative_to(datasite)
+        approvals_rel = self._approval_dir(review_rel, self.email)
 
         for do_email in dict.fromkeys([*read_dos, *approval_dos]):
             ctx.open(inbox_rel).grant_read_access(do_email)
@@ -857,12 +886,12 @@ class SyftEnclaveClient:
                 enclave_approval_file_name(do_email),
                 log_request_file_name(do_email),
             ):
-                ctx.open(review_rel / name).grant_write_access(do_email)
+                ctx.open(approvals_rel / name).grant_write_access(do_email)
 
         # Each DO and the submitter show who approved the job, and which files.
         approval_readers = list(dict.fromkeys([ref.ds_email, *approval_dos]))
         for party in approval_dos:
-            approval_file = ctx.open(review_rel / enclave_approval_file_name(party))
+            approval_file = ctx.open(approvals_rel / enclave_approval_file_name(party))
             for email in approval_readers:
                 approval_file.grant_read_access(email)
 

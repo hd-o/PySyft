@@ -67,6 +67,7 @@ from syft.sync.connections.s3.config import (
     S3ConnectionConfig,
 )
 from syft.sync.connections.s3.factory import s3_connections
+from syft.sync.connections.s3.nitro import RESET_DELIVERY_VIEW, NitroPeerKeys
 from syft.sync.connections.config import ConnectionRouterConfig
 from syft.sync.platforms.gdrive_files_platform import GdriveFilesPlatform
 from syft.sync.connections.protocols import Connections
@@ -1234,6 +1235,12 @@ class SyftboxManager(BaseModelCallbackMixin):
                 for peer in self.peer_manager.approved_peers:
                     if peer.email not in previously_approved:
                         self._post_approve_peer_do(peer.email)
+                    if (
+                        peering.nitro
+                        and peer.email in peering.nitro.policies
+                        and peering.nitro.reset_stage(peer.email)
+                    ):
+                        self._restore_nitro_peer(peer.email, peering.nitro)
         else:
             cast(PeerManager, self.peer_manager).load_peers(
                 force_download=force_download
@@ -1241,6 +1248,20 @@ class SyftboxManager(BaseModelCallbackMixin):
         if self.has_ds_role:
             self._init_new_watcher_peer_states()
         self._emit_peers_loaded()
+
+    def _restore_nitro_peer(self, peer: str, keys: NitroPeerKeys) -> None:
+        """Retry the replacement's delivery view and collection grants after peering."""
+        with keys.publishing_to(peer):
+            boot = keys.boot(peer)
+            if keys.reset_stage(peer) == RESET_DELIVERY_VIEW:
+                self.datasite_owner_syncer.event_cache.delivery_tracker.reset(peer)
+                keys.mark_view_reset(peer, boot)
+            restorers = self.callbacks.get("restore_nitro_collections", ())
+            for restore in restorers:
+                # Propagate failures so a partial restore is retried next sync.
+                restore(peer)
+        if restorers:
+            keys.finish_reset(peer, boot)
 
     def _init_new_watcher_peer_states(self) -> None:
         """Set up the watcher state of each syncable peer that has none yet,

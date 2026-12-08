@@ -464,6 +464,8 @@ class S3PeeringConnection(PeeringConnection):
             previous_request = session.request
             self._receive(session, record)
             if was_approved and session.state != PeerState.ACCEPTED:
+                if self.nitro and peer in self.nitro.policies:
+                    self.nitro.invalidate_collection_grants(peer)
                 self._withdraw_collections(peer, previous_request)
                 session.cleanup_pending = True
             session.received_revision = record.revision
@@ -583,12 +585,6 @@ class S3PeeringConnection(PeeringConnection):
                 session, etag = self._refresh(peer)
             except SyftPeerNotReadyError:
                 continue
-            if (
-                self.nitro
-                and peer in self.nitro.policies
-                and self.nitro.reset_needed(peer)
-            ):
-                self.revoked_with_grants.add(peer)
             if session.cleanup_pending:
                 self.revoked_with_grants.add(peer)
             if session.delete_mirror:
@@ -642,8 +638,6 @@ class S3PeeringConnection(PeeringConnection):
         if session.cleanup_pending:
             session.cleanup_pending = False
             self._save(session, etag)
-        if self.nitro and peer in self.nitro.policies:
-            self.nitro.finish_reset(peer, self.nitro.boot(peer))
 
     def incoming_peer_requests(self) -> list[str]:
         return [

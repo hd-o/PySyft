@@ -18,7 +18,11 @@ from syft.sync.messages.proposed_filechange import ProposedFileChangesMessage
 
 CHALLENGE_LIFETIME_SECONDS = 120
 MAX_RELEASE_LIFETIME_SECONDS = 300
-NITRO_STATE_VERSION = 1
+NITRO_STATE_VERSION = 2
+# The delivery view and the RDS catalog have different consumers. A plain
+# sync client can finish the former while leaving the latter for RDS login.
+RESET_DELIVERY_VIEW = 1
+RESTORE_COLLECTION_GRANTS = 2
 
 
 def boot_key_digest(bundle: dict) -> str:
@@ -51,7 +55,7 @@ class NitroPeerKeys:
         self.policies = policies
         self.own_boot = own_boot
         self.check_enrollment = check_enrollment
-        self._publication: ContextVar[tuple[str, str] | None] = ContextVar(
+        self._publication: ContextVar[tuple[str, str, int] | None] = ContextVar(
             "syft_nitro_publication", default=None
         )
         self._revoking: ContextVar[tuple[str, str] | None] = ContextVar(
@@ -83,6 +87,20 @@ class NitroPeerKeys:
                 "CREATE TABLE IF NOT EXISTS nitro_submission_files "
                 "(path TEXT PRIMARY KEY, job TEXT NOT NULL, digest TEXT NOT NULL, boot TEXT)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS nitro_grant_epochs (peer TEXT PRIMARY KEY, epoch INTEGER NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS nitro_regrants "
+                "(peer TEXT, collection TEXT, epoch INTEGER, PRIMARY KEY(peer,collection))"
+            )
+            if version == 1:
+                # V1 discarded completed revocations, so surviving local ACLs
+                # cannot prove an explicit grant still belongs to this peer.
+                db.execute(
+                    "INSERT OR IGNORE INTO nitro_grant_epochs "
+                    "SELECT peer,1 FROM nitro_keys"
+                )
             db.execute(f"PRAGMA user_version = {NITRO_STATE_VERSION}")
 
     def begin(self, peer: str) -> bytes:
@@ -112,7 +130,7 @@ class NitroPeerKeys:
         with closing(sqlite3.connect(self.path)) as db, db:
             changed = db.execute(
                 "UPDATE nitro_keys SET nonce=NULL, bundle=?, expires=?, "
-                "reset_view=(reset_view OR (boot IS NOT NULL AND boot != ?)), boot=? "
+                "reset_view=CASE WHEN boot IS NOT NULL AND boot != ? THEN 1 ELSE reset_view END, boot=? "
                 "WHERE peer=? AND policy=? AND nonce=? AND challenge_deadline>?",
                 (
                     json.dumps(bundle),
@@ -149,9 +167,19 @@ class NitroPeerKeys:
             return retiring[1]
         return self.binding(peer)[1] if peer in self.policies else self.own_boot
 
+    def last_attested_boot(self, peer: str) -> str | None:
+        """Identify an owner's cached review while offline. Sending still requires a lease."""
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT boot FROM nitro_keys WHERE peer=? AND policy=?",
+                (peer, self.policies[peer]),
+            ).fetchone()
+        return row[0] if row else None
+
     def revoke(self, peer: str) -> None:
         """Withhold the key immediately, including while its S3 mailbox is offline."""
         with closing(sqlite3.connect(self.path)) as db, db:
+            self._invalidate_collection_grants(db, peer)
             db.execute("DELETE FROM pending_nitro_shares WHERE peer=?", (peer,))
             db.execute(
                 "INSERT OR IGNORE INTO nitro_revocations "
@@ -185,12 +213,61 @@ class NitroPeerKeys:
         finally:
             self._revoking.reset(token)
 
-    def reset_needed(self, peer: str) -> bool:
+    def reset_stage(self, peer: str) -> int:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute(
                 "SELECT reset_view FROM nitro_keys WHERE peer=?", (peer,)
             ).fetchone()
-        return bool(row and row[0])
+        return row[0] if row else 0
+
+    def mark_view_reset(self, peer: str, boot: str) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "UPDATE nitro_keys SET reset_view=? WHERE peer=? AND boot=? AND reset_view=?",
+                (RESTORE_COLLECTION_GRANTS, peer, boot, RESET_DELIVERY_VIEW),
+            )
+
+    @staticmethod
+    def _invalidate_collection_grants(db: sqlite3.Connection, peer: str) -> None:
+        db.execute(
+            "INSERT INTO nitro_grant_epochs VALUES (?,1) ON CONFLICT(peer) "
+            "DO UPDATE SET epoch=epoch+1",
+            (peer,),
+        )
+        db.execute("DELETE FROM nitro_regrants WHERE peer=?", (peer,))
+
+    def invalidate_collection_grants(self, peer: str) -> None:
+        """A peer withdrawal retires its existing explicit dataset grants."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self._invalidate_collection_grants(db, peer)
+
+    def grant_epoch(self, peer: str) -> int:
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT epoch FROM nitro_grant_epochs WHERE peer=?", (peer,)
+            ).fetchone()
+        return row[0] if row else 0
+
+    def record_collection_grant(self, peer: str, collection: str, epoch: int) -> None:
+        """Keep an owner's new grant only if no revocation raced its publication."""
+        if epoch:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute(
+                    "INSERT OR REPLACE INTO nitro_regrants SELECT peer,?,epoch "
+                    "FROM nitro_grant_epochs WHERE peer=? AND epoch=?",
+                    (collection, peer, epoch),
+                )
+
+    def may_restore_explicit_grant(self, peer: str, collection: str) -> bool:
+        """After withdrawal only an explicit grant made in the new epoch carries forward."""
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT 1 FROM nitro_grant_epochs AS e WHERE e.peer=? AND NOT EXISTS "
+                "(SELECT 1 FROM nitro_regrants AS g WHERE g.peer=e.peer AND "
+                "g.epoch=e.epoch AND g.collection=?)",
+                (peer, collection),
+            ).fetchone()
+        return row is None
 
     def finish_reset(self, peer: str, boot: str) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -204,7 +281,15 @@ class NitroPeerKeys:
         if peer not in self.policies:
             yield
             return
-        token = self._publication.set((peer, self.binding(peer)[1]))
+        active = self._publication.get()
+        if active and active[0] == peer:
+            self.check_publication(peer)
+            yield
+            self.check_publication(peer)
+            return
+        token = self._publication.set(
+            (peer, self.binding(peer)[1], self.grant_epoch(peer))
+        )
         try:
             yield
             self.check_publication(peer)
@@ -214,7 +299,11 @@ class NitroPeerKeys:
     def check_publication(self, peer: str) -> None:
         if peer in self.policies:
             self.check_enrollment(peer)
-            if self._publication.get() != (peer, self.binding(peer)[1]):
+            if self._publication.get() != (
+                peer,
+                self.binding(peer)[1],
+                self.grant_epoch(peer),
+            ):
                 raise needs_attestation(peer)
 
     def before_put_attempt(self, **_kwargs: object) -> None:
@@ -324,3 +413,5 @@ class NitroPeerKeys:
             db.execute("DELETE FROM nitro_revocations")
             db.execute("DELETE FROM nitro_submissions")
             db.execute("DELETE FROM nitro_submission_files")
+            db.execute("DELETE FROM nitro_grant_epochs")
+            db.execute("DELETE FROM nitro_regrants")

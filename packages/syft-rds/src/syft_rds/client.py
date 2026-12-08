@@ -158,6 +158,9 @@ class SyftRDSClient(BaseModel):
             self.job_client.api_resolver = resolver
         # React to sync-engine peer lifecycle events with RDS-owned logic.
         self.sync_engine.on("peer_approved", self._on_peer_approved)
+        self.sync_engine.on(
+            "restore_nitro_collections", self._restore_nitro_collections
+        )
         self.sync_engine.on("peers_loaded", self._on_peers_loaded)
         # React to collection restores so RDS can run dataset-specific post-processing
         # (the private dataset's data_dir fixup) without the sync core knowing datasets.
@@ -358,7 +361,53 @@ class SyftRDSClient(BaseModel):
         """A peer was approved: set up their DS job folder and share datasets."""
         if self.has_do_role:
             self.job_client.setup_ds_job_folder_as_do(peer_email)
-            self._share_any_datasets_with_peer(peer_email)
+            peering = self.peer_manager.authenticated_peering
+            if peering and peering.nitro and peer_email in peering.nitro.policies:
+                if not peering.nitro.reset_stage(peer_email):
+                    self._restore_nitro_collections(peer_email, any_only=True)
+            else:
+                self._share_any_datasets_with_peer(peer_email)
+
+    def _restore_nitro_collections(self, peer: str, *, any_only: bool = False) -> None:
+        """Grant current local mock files to an approved Nitro boot under their effective rules."""
+        storage = self.dataset_manager.storage
+        permissions = self.sync_engine.datasite_owner_syncer.perm_context
+        permissions._reload()
+        nitro = self.peer_manager.authenticated_peering.nitro
+        published = self.sync_engine._connection_router.owner_list_all_collections_with_permissions(
+            DATASET_COLLECTION_PREFIX
+        )
+        staged = {(c.tag, c.variant, c.content_hash): c for c in published}
+        for ref in storage.iter_dataset_refs_all_protocols(self.email):
+            audience = self.dataset_manager.recover_audience_from_ruleset(
+                ref.name, ref.protocol_version
+            )
+            if audience != SHARE_WITH_ANY and (any_only or peer not in audience):
+                continue
+            dataset = storage.read_dataset(ref)
+            files = self._collect_mock_files(dataset)
+            directory = dataset.mock_dir.relative_to(self.syftbox_folder / self.email)
+            names = [str(directory / name) for name in files]
+            if not names or not all(permissions.can_read(path, peer) for path in names):
+                continue
+            digest = compute_file_hashes(files)
+            variant = dataset_variant(ref.protocol_version)
+            collection = staged.get((ref.name, variant, digest))
+            if collection is None:
+                # A locally edited or never-published layout has no matching grant to restore.
+                continue
+            if audience == SHARE_WITH_ANY:
+                if not collection.has_any_permission or not all(
+                    permissions.can_read(path, "*") for path in names
+                ):
+                    continue
+            else:
+                if any_only or not nitro.may_restore_explicit_grant(
+                    peer, collection.folder_id
+                ):
+                    continue
+            prefix = MOCK_DATASET_SPEC.wire_prefix(variant)
+            self.sync_engine.share_collection(prefix, ref.name, digest, [peer])
 
     def _on_collection_restored(self, prefix: str, tag: str, local_dir: Any) -> None:
         """A collection was restored from the backend by the owner-syncer.

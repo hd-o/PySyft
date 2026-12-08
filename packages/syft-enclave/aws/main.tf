@@ -182,7 +182,7 @@ resource "aws_ecs_service" "enclave" {
     container_name   = "enclave"
     container_port   = 8080
   }
-  depends_on = [aws_iam_role_policy.pull_guest]
+  depends_on = [aws_iam_role_policy.pull_guest, module.storage]
   timeouts { create = "15m" }
 }
 

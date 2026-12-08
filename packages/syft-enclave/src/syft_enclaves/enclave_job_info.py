@@ -107,6 +107,8 @@ class EnclaveJobInfo(JobInfo):
     # Called with the path of a file this job wrote, so the enclave client can
     # push it. None pushes nothing.
     _on_file_change: Optional[Callable[[Path], None]] = None
+    _approval_dir_at_read: Optional[Path] = None
+    _current_approval_dir: Optional[Callable[[Path, str], Path]] = None
 
     @classmethod
     def from_job_info(
@@ -114,22 +116,43 @@ class EnclaveJobInfo(JobInfo):
         job: JobInfo,
         required_approvers: Optional[list[str]] = None,
         on_file_change: Optional[Callable[[Path], None]] = None,
+        approval_dir_for: Optional[Callable[[Path, str], Path]] = None,
     ) -> EnclaveJobInfo:
         instance = cls.__new__(cls)
         instance.__dict__.update(job.__dict__)
         instance._required_approvers = required_approvers
+        instance._current_approval_dir = approval_dir_for
+        # Rewrapping an existing handle must keep the boot the owner reviewed,
+        # including when another process re-attests during the approval call.
+        if approval_dir_for is not None and instance._approval_dir_at_read is None:
+            instance._approval_dir_at_read = approval_dir_for(
+                job.job_review_path, job.datasite_owner_email
+            )
         if on_file_change is not None:
             instance._on_file_change = on_file_change
         return instance
 
     @property
-    def _approval_file(self) -> Path:
-        return self.job_review_path / enclave_approval_file_name(
-            self.current_user_email
+    def approval_dir(self) -> Path:
+        """The review files for the particular guest boot this job was read from."""
+        return self._approval_dir_at_read or self.job_review_path
+
+    @property
+    def is_current_review(self) -> bool:
+        return (
+            self._current_approval_dir is None
+            or self.approval_dir
+            == self._current_approval_dir(
+                self.job_review_path, self.datasite_owner_email
+            )
         )
 
+    @property
+    def _approval_file(self) -> Path:
+        return self.approval_dir / enclave_approval_file_name(self.current_user_email)
+
     def _load_own_approval(self) -> PartyApprovalStatus:
-        if not self._approval_file.exists():
+        if not self.can_approve:
             raise PermissionError(
                 f"No approval file for {self.current_user_email} on job "
                 f"'{self.name}'. The enclave writes one per designated party "
@@ -174,7 +197,7 @@ class EnclaveJobInfo(JobInfo):
                 "Read this party's approval in `approved_read_permissions`."
             )
         return read_permissions_approved_by_all_parties(
-            self.job_review_path,
+            self.approval_dir,
             self.requested_read_permissions,
             self._required_approvers,
         )
@@ -189,7 +212,7 @@ class EnclaveJobInfo(JobInfo):
         """
         if self._state.status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.RUNNING):
             return self._state.status.value
-        approvals = _party_approvals(self.job_review_path, self._required_approvers)
+        approvals = _party_approvals(self.approval_dir, self._required_approvers)
         if not approvals and self._required_approvers is None:
             # Off the enclave, before it distributed the job: its state is pending.
             return self._state.status.value
@@ -202,7 +225,7 @@ class EnclaveJobInfo(JobInfo):
         A submitter sees its own job as soon as it submits, before the enclave
         has distributed it, so seeing the job is not enough to approve it.
         """
-        return self._approval_file.exists()
+        return self.is_current_review and self._approval_file.exists()
 
     def _status_from_approvals(
         self, approvals: list[Optional[PartyApprovalStatus]]
@@ -235,7 +258,7 @@ class EnclaveJobInfo(JobInfo):
         approvals = [
             approval or PartyApprovalStatus(party=party)
             for party, approval in _party_approvals(
-                self.job_review_path, self._required_approvers
+                self.approval_dir, self._required_approvers
             )
         ]
         if not approvals:
@@ -371,8 +394,8 @@ class EnclaveJobInfo(JobInfo):
     def _save_own_log_request(self, log_file: str, request: LogRequest) -> None:
         """Replace this party's request for ``log_file``, and push the file."""
         me = self.current_user_email
-        path = self.job_review_path / log_request_file_name(me)
-        update = load_log_request(self.job_review_path, me)
+        path = self.approval_dir / log_request_file_name(me)
+        update = load_log_request(self.approval_dir, me)
         update = update or RequestedPermissionsUpdate(party=me)
         update.logs[log_file] = request
         update.save_json(path)

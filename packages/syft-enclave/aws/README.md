@@ -273,11 +273,17 @@ image, and have each participant verify the new task policy.
 A binding lasts at most five minutes. Call `attest_nitro_peer` again to renew
 it. Failed private shares stay encrypted in the owner's local enrollment
 directory and retry during sync. After a guest replacement, re-attest and
-re-establish peering. Re-share already delivered private datasets from their
-owners. For a pending job, the researcher calls
-`reprovision_pending_job(job)` with the retained submission. Review and
-approve the submission for the new boot. Keep each owner's private sources,
-keys, and enrollment directory for recovery.
+re-establish peering. Each owner restores the mock catalog during sync
+using their current read permissions and grant records. Re-share already
+delivered private datasets from their owners. When upgrading an older
+Nitro enrollment, reissue explicit mock access with
+`share_dataset(tag, [guest])` so the owner has a current grant on record.
+For a pending job, the researcher calls
+`reprovision_pending_job(job)` with the retained submission. The guest
+stores approvals and log-release requests in the job's review directory
+under `boots/<guest-key-bundle-digest>/`. Wait until the fresh job handle's
+`can_approve` flag is true, then approve it. Keep each owner's private
+sources, keys, and enrollment directory for recovery.
 
 For automated regression, one test operator can exercise all three roles
 using disposable synthetic identities. Keep production keys with their
@@ -293,6 +299,19 @@ profile for a final scan of the disposable bucket.
 cd ../..
 uv run --locked --all-packages --extra nitro pytest -n auto \
   tests/aws/test_nitro_job.py::test_live_nitro_job
+```
+
+To repeat the restart check, add `restart_signal` to the trial JSON. Set
+it to a new local file path shared with the trial operator. The test writes
+that file after one approval, with a private share queued under a rejected
+attestation. Once the signal appears, confirm the one running task in the
+disposable service and stop it. The service starts a replacement at the same
+revision. The test waits for new attested keys and fresh approvals.
+
+```sh
+aws ecs list-tasks --cluster "$NAME-capacity" --service-name "$NAME"
+aws ecs stop-task --cluster "$NAME-capacity" --task "$TRIAL_TASK_ARN" \
+  --reason "Disposable Syft guest replacement test"
 ```
 
 The test creates synthetic secrets and verifies the result, log readers,

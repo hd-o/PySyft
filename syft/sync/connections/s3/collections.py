@@ -166,7 +166,8 @@ class S3CollectionsConnection(CollectionsConnection):
             )
         path = _Collection(prefix, tag, content_hash).path
         owner = self._storage.email
-        manifest_bytes = self._get_decrypted(f"{self._owner_root}/manifests/{path}")
+        handle = f"{self._owner_root}/manifests/{path}"
+        manifest_bytes = self._get_decrypted(handle)
         manifest = _CollectionManifest.model_validate_json(manifest_bytes)
         for reader in dict.fromkeys(users):
             files = (
@@ -179,9 +180,14 @@ class S3CollectionsConnection(CollectionsConnection):
                 for name in manifest.files
             )
             with self._peers.publishing_to(reader):
+                nitro = self._storage.nitro
+                tracked = nitro and reader in nitro.policies
+                epoch = nitro.grant_epoch(reader) if tracked else 0
                 self._grants.publish(
                     reader, self._pair_root(owner, reader), path, files
                 )
+                if tracked:
+                    nitro.record_collection_grant(reader, handle, epoch)
 
     def _collections(self, root: str, prefix: str) -> Iterator[_Collection]:
         manifests = f"{root}/manifests/"
