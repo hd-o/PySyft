@@ -173,24 +173,29 @@ SyftBox/
 *.swp
 *~
 
-# Claude AI settings
-#
-# Skills are private by default: .claude/skills/* ignores every skill, so a new
-# one is never committed by accident. Share a skill with the team by adding a
-# !-rule for it below.
+# Claude Code settings and shared skills link.
 .claude/*
 !.claude/settings.json
-!.claude/skills/
-.claude/skills/*
 !.claude/skills/syft-pr-review/
 !.claude/skills/syft-pr-quickfix/
 !.claude/skills/syft-pr-quickfix-iterate/
 !.claude/skills/open-pr/
+
+# Skills are private by default. Share a skill by adding an exception below.
+.agents/*
+!.agents/skills/syft-pr-review/
+!.agents/skills/syft-pr-quickfix/
+!.agents/skills/syft-pr-quickfix-iterate/
+!.agents/skills/open-pr/
+
 # The root CLAUDE.md is shared. Nested ones are personal, unless re-included below.
 CLAUDE.md
 !/CLAUDE.md
 !packages/syft-enclave/tinfoil/CLAUDE.md
 CLAUDE.local.md
+
+# AI settings
+AGENTS.override.md
 
 # CI test outputs
 test_outputs/
@@ -214,9 +219,6 @@ packages/syft-bg/docs/sync-review-notes.md
 notebooks/ai_audit/internal/data/pdfs
 notebooks/ai_audit/internal/data/manifest.csv
 notebooks/ai_audit/internal/data/readme.md
-
-.agents/
-AGENTS.md
 
 # Local JupyterLab state (jupyter MCP server runs from repo root)
 .jupyter/

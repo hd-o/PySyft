@@ -1,8 +1,9 @@
 # Development guidelines
 
 These guidelines apply to all code in this repo. How we write about the code is in `language.md`.
-Claude Code reads this file through `CLAUDE.md`. Every PR description rates the PR against the
-high-level, mid-level and low-level sections below, and so does the `syft-pr-review` skill.
+The repository's `AGENTS.md` points agents to these guidelines.
+Every PR description rates the PR against the high-level, mid-level and low-level
+sections below, and so does the `syft-pr-review` skill.
 
 ## High level
 

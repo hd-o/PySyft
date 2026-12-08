@@ -1,7 +1,7 @@
 ---
 name: open-pr
 description: Open a pull request for the current branch of the syft repo. Runs pre-commit, writes a conventional-commit title, and fills in the repo's PR template. Use when asked to open, create or make a PR, or to push and open a PR.
-allowed-tools: Bash(git:*), Bash(gh:*), Bash(pre-commit:*)
+allowed-tools: Bash(git:*) Bash(gh:*) Bash(pre-commit:*)
 ---
 
 # Open a PR

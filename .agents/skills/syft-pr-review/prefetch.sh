@@ -2,7 +2,7 @@
 #
 # Gather everything the syft-pr-review skill reads, in one call.
 #
-# Usage: .claude/skills/syft-pr-review/prefetch.sh <pr-number> [outdir]
+# Usage: .agents/skills/syft-pr-review/prefetch.sh <pr-number> [outdir]
 #        outdir defaults to /tmp/pr-<pr-number>
 #
 # Writes to outdir and prints an index. Read-only with respect to the working
@@ -37,10 +37,9 @@ gh pr view "$PR" --json files \
   | sort -rn >"$OUT/files.txt"
 
 # Lock files, notebooks and generated data are counted and skipped, not read.
-# `.claude/` too: agent tooling is not the PR author's work, and it rides along
-# in the diff whenever a skill edit is landed on the branch before it lands on
-# the base. Reviewing it would attribute it to the wrong person.
-grep -E '(\.lock|lock\.json|\.ipynb|\.min\.(js|css)|\.svg|\.png|\.csv|\.parquet)$|(^| )\.claude/' \
+# Agent tooling can appear in a PR when a skill edit lands on the branch before
+# the base. Skip those files to avoid attributing them to the PR author.
+grep -E '(\.lock|lock\.json|\.ipynb|\.min\.(js|css)|\.svg|\.png|\.csv|\.parquet)$|(^| )\.(claude/|agents/skills/)' \
   "$OUT/files.txt" >"$OUT/files-skippable.txt" || true
 
 # ----------------------------------------------------------------- history ---

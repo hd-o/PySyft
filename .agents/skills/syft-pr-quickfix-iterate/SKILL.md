@@ -1,7 +1,10 @@
 ---
 name: syft-pr-quickfix-iterate
 description: Improve the syft-pr-quickfix skill from feedback. Takes a missed finding, a wrong finding, a bad fix, a complaint about the report, or a new check. Logs the feedback to an archive, turns it into a general rule, edits syft-pr-quickfix/SKILL.md within a size budget, and re-runs the check on the PR that prompted the feedback. Use when the user gives feedback on a quickfix report — "finding 3 is wrong", "you missed that X", "also look for Y".
-allowed-tools: Bash(gh:*), Bash(git:*), Bash(cat:*), Bash(sed:*), Bash(grep:*), Bash(rg:*), Bash(wc:*), Bash(ls:*), Bash(./.claude/skills/syft-pr-review/prefetch.sh:*), Read, Write, Edit, Glob, Grep, Skill, AskUserQuestion
+allowed-tools: >-
+  Bash(gh:*) Bash(git:*) Bash(cat:*) Bash(sed:*) Bash(grep:*) Bash(rg:*)
+  Bash(wc:*) Bash(ls:*) Bash(./.agents/skills/syft-pr-review/prefetch.sh:*)
+  Read Write Edit Glob Grep Skill AskUserQuestion
 ---
 
 # Improve the syft-pr-quickfix skill
@@ -12,8 +15,8 @@ prompted the feedback.
 
 There are two files:
 
-- `.claude/skills/syft-pr-quickfix/SKILL.md` is the skill you edit. It has a size budget.
-- `.claude/skills/syft-pr-quickfix-iterate/feedback.md` holds every past piece of feedback. Only
+- `syft-pr-quickfix/SKILL.md` is the skill you edit. It has a size budget.
+- `syft-pr-quickfix-iterate/feedback.md` holds every past piece of feedback. Only
   append to it. The archive keeps the detail, so the skill itself can stay short.
 
 Both skills are checked in, through `!` rules in `.gitignore`. Changes to them go to `dev` in a
@@ -41,7 +44,7 @@ If no feedback came with the request, ask what should change and which report pr
 3. Decide whether the rule is missing, or whether the skill already says it and was not followed.
    If the skill already says it, rewrite that text so it is clearer or more prominent. Do not add a
    second rule on the same subject.
-4. If `~/.claude/skills/write-doc/SKILL.md` exists, read it and follow its rules for every sentence
+4. If `~/.agents/skills/write-doc/SKILL.md` exists, read it and follow its rules for every sentence
    you write.
 5. Edit `syft-pr-quickfix/SKILL.md`, and stay inside **Size budget** below.
 6. Re-run `syft-pr-quickfix` on the PR that prompted the feedback. Show that the missed finding now
@@ -81,7 +84,7 @@ really one idea, replace them with that one idea, and tell the user which rules 
 the edit:
 
 ```bash
-wc -l .claude/skills/syft-pr-quickfix/SKILL.md
+wc -l .agents/skills/syft-pr-quickfix/SKILL.md
 ```
 
 Do not drop a new rule to stay inside the budget. Instead, merge the rule into one that says

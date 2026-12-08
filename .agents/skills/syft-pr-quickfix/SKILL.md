@@ -1,7 +1,10 @@
 ---
 name: syft-pr-quickfix
 description: Check a syft pull request for ten design problems (code paths for cases that never happen, duplicated state, old concepts under new names, half-built objects, the same job done in two places, returning False/None instead of raising, names that do not match the code, vague names, inline values with no name, and nested dict types that do not say what maps to what) and print a short numbered list of easy fixes, with harder findings in an appendix, so the user can say "fix 2 and 5". Takes a PR number or URL. Use when the user says "quickfix PR 1234", "check this PR for quick fixes", or "what should be cleaned up in <PR link>".
-allowed-tools: Bash(gh:*), Bash(git:*), Bash(cat:*), Bash(sed:*), Bash(grep:*), Bash(rg:*), Bash(mkdir:*), Bash(wc:*), Bash(ls:*), Bash(jq:*), Bash(./.claude/skills/syft-pr-review/prefetch.sh:*), Read, Write, Glob, Grep
+allowed-tools: >-
+  Bash(gh:*) Bash(git:*) Bash(cat:*) Bash(sed:*) Bash(grep:*) Bash(rg:*)
+  Bash(mkdir:*) Bash(wc:*) Bash(ls:*) Bash(jq:*)
+  Bash(./.agents/skills/syft-pr-review/prefetch.sh:*) Read Write Glob Grep
 ---
 
 # Check a syft PR for quick fixes
@@ -16,11 +19,11 @@ A PR number or URL. If none was given, ask for it.
 
 ## Steps
 
-1. Fetch the PR with the prefetch script of the `syft-pr-review` skill. It writes the diff, split
-   per file, to `/tmp/pr-<N>/`:
+1. From the repository root, replace `1234` with the PR number and run the
+   prefetch script. It writes the per-file diffs to `/tmp/pr-<N>/`.
 
    ```bash
-   ./.claude/skills/syft-pr-review/prefetch.sh <N>
+   ./.agents/skills/syft-pr-review/prefetch.sh 1234
    ```
 
 2. Read the source files in `diff-index.txt`. Skip the files in `files-skippable.txt` and the

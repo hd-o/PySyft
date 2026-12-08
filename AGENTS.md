@@ -1,15 +1,15 @@
-# CLAUDE.md
+# Agent Instructions
 
-Guidance for Claude Code in this repository. This file is checked in and shared with the team. Put
-personal instructions in a `CLAUDE.local.md` next to this file; git ignores it.
+This file is checked in and shared with the team. Put personal instructions in a `CLAUDE.local.md`
+or `AGENTS.override.md` next to this file; git ignores it.
 
 ## Guidelines
 
 Follow these guidelines when you write code, PR descriptions or reviews. The `syft-pr-review` skill
 rates PRs against the same guidelines.
 
-@dev-guidelines/guidelines.md
-@dev-guidelines/language.md
+- @./dev-guidelines/guidelines.md
+- @./dev-guidelines/language.md
 
 Before you commit, check every new or changed name and line in the diff against the low-level
 section of `guidelines.md`, and fix what breaks it. Ruff and the tests do not check this.
