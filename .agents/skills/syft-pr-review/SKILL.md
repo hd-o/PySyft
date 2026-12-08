@@ -1,7 +1,10 @@
 ---
 name: syft-pr-review
 description: Write a review document for a syft pull request. Takes a PR number or URL, reads the diff, and produces a checkbox-structured summary of the flows that changed with the new and changed code under each, the tests, and any code-standards problems in the new code. Use when the user says "review PR 1234", "write me a review doc for <PR link>", or "what changed in this PR".
-allowed-tools: Bash(gh:*), Bash(git:*), Bash(cat:*), Bash(sed:*), Bash(grep:*), Bash(rg:*), Bash(mkdir:*), Bash(wc:*), Bash(ls:*), Bash(jq:*), Bash(bash:*), Bash(./.claude/skills/syft-pr-review/prefetch.sh:*), Read, Write, Glob, Grep
+allowed-tools: >-
+  Bash(gh:*) Bash(git:*) Bash(cat:*) Bash(sed:*) Bash(grep:*) Bash(rg:*)
+  Bash(mkdir:*) Bash(wc:*) Bash(ls:*) Bash(jq:*) Bash(bash:*)
+  Bash(./.agents/skills/syft-pr-review/prefetch.sh:*) Read Write Glob Grep
 ---
 
 # Review a syft PR
@@ -16,8 +19,10 @@ A PR number or URL. If none was given, ask for it.
 
 ## Step 1 — Prefetch, in one call
 
+From the repository root, replace `1234` with the PR number and run:
+
 ```bash
-./.claude/skills/syft-pr-review/prefetch.sh <N>       # writes /tmp/pr-<N>/
+./.agents/skills/syft-pr-review/prefetch.sh 1234
 ```
 
 It prints an index and writes:
