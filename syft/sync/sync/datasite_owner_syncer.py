@@ -431,9 +431,52 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
             log_messages = self.get_all_accepted_events_messages(whole_log_since)
         else:
             log_messages = []
+        self._exclude_owner_local_folders(
+            full_checkpoint, [*incrementals, rolling_state, *log_messages]
+        )
         return OwnerStateOnBackend(
             full_checkpoint, incrementals, rolling_state, log_messages, log_is_whole
         )
+
+    def _owner_local_folders(self) -> tuple[Path, ...]:
+        """Private collection folders for which S3 holds no backup."""
+        if not isinstance(
+            self.connection_router.connections.peering_con, S3PeeringConnection
+        ):
+            return ()
+        return tuple(
+            layout.local_subpath
+            for spec in self.collection_specs
+            if spec.owner_only
+            for layout in spec.layouts
+        )
+
+    def _exclude_owner_local_folders(
+        self,
+        checkpoint: Checkpoint | None,
+        batches: list[
+            RollingState | IncrementalCheckpoint | FileChangeEventsMessage | None
+        ],
+    ) -> None:
+        """Exclude S3's local-only files from old owner state before replay or compaction."""
+        folders = self._owner_local_folders()
+        if not folders:
+            return
+
+        def can_restore(path: str | Path) -> bool:
+            return not any(Path(path).is_relative_to(folder) for folder in folders)
+
+        if checkpoint is not None:
+            checkpoint.files = [
+                file for file in checkpoint.files if can_restore(file.path)
+            ]
+        for batch in batches:
+            if batch is not None:
+                batch.events = [
+                    event
+                    for event in batch.events
+                    if can_restore(event.path_in_datasite)
+                ]
 
     def _apply_full_checkpoint(self, checkpoint: Checkpoint | None) -> None:
         """Restore a full snapshot."""
@@ -744,7 +787,9 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
     def _record_local_changes(self) -> None:
         """Update the file hashes from the local files, and add the changes to
         the owner's persisted state. The caller then calls ``save_owner_state``."""
-        file_change_events_message = self.event_cache.process_local_file_changes()
+        file_change_events_message = self.event_cache.process_local_file_changes(
+            self._owner_local_folders()
+        )
         if file_change_events_message is not None:
             self._queue_for_owner_state(file_change_events_message)
 
@@ -1369,6 +1414,7 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
         print(f"Found {len(incremental_cps)} incremental checkpoints to compact")
 
         incrementals_in_order = sorted(incremental_cps, key=lambda c: c.sequence_number)
+        self._exclude_owner_local_folders(existing_checkpoint, incrementals_in_order)
         events = [
             event for checkpoint in incrementals_in_order for event in checkpoint.events
         ]

@@ -2,14 +2,18 @@
 
 import json
 import time
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
+from syft.sync.checkpoints.checkpoint import Checkpoint, IncrementalCheckpoint
+from syft.sync.checkpoints.rolling_state import RollingState
 from syft.sync.connections.exceptions import ConnectionUnavailableError
 from syft.sync.connections.s3.config import S3ConnectionConfig, prepare_s3_identity
 from syft.sync.connections.s3.nitro import boot_key_digest
 from syft.sync.peers.exceptions import SyftPeerNotReadyError
+from syft.sync.events.file_change_event import FileChangeEventsMessage
 from syft_rds import login_do, login_ds
 from tests.aws.test_s3_collaboration import (
     OWNER,
@@ -21,6 +25,77 @@ from tests.aws.test_s3_collaboration import (
 )
 
 POLICY = "4" * 64
+
+
+@pytest.mark.parametrize("source", ["log", "incremental", "rolling", "full"])
+def test_s3_restore_preserves_owner_local_file_state(tmp_path, monkeypatch, source):
+    with simulated_collaboration(tmp_path, monkeypatch) as (bucket, region, roles, _):
+        login = enrolled_login(bucket, region, roles, tmp_path, monkeypatch)
+        owner = login(OWNER)
+        syncer = owner.sync_engine.datasite_owner_syncer
+        folder = Path("private/syft_datasets/v0/input")
+        retained, edited, deleted = (
+            folder / name for name in ("retained", "edited", "deleted")
+        )
+        datasite = owner.syftbox_folder / OWNER
+        (datasite / folder).mkdir(parents=True)
+        (datasite / retained).write_bytes(b"retained")
+        (datasite / edited).write_bytes(b"current")
+        ordinary = Path("ordinary.txt")
+        writes = syncer.event_cache.create_events_for_files(
+            {edited: b"stale", deleted: b"deleted locally", ordinary: b"restore me"}
+        )
+        events = [
+            *writes.events,
+            syncer._deletion_event(str(retained)),
+            syncer._deletion_event(str(deleted)),
+        ]
+        router = owner.sync_engine._connection_router
+        if source == "full":
+            router.upload_checkpoint(Checkpoint(email=OWNER).with_events(writes.events))
+        elif source == "log":
+            router.owner_write_events_message_to_syftbox(
+                FileChangeEventsMessage(events=events)
+            )
+        elif source == "incremental":
+            router.upload_incremental_checkpoint(
+                IncrementalCheckpoint(email=OWNER, sequence_number=1, events=events)
+            )
+        else:
+            router.upload_rolling_state(
+                RollingState(email=OWNER, base_checkpoint_timestamp=0, events=events)
+            )
+        owner = login(OWNER)
+        owner.sync()
+        assert (datasite / retained).read_bytes() == b"retained"
+        assert (datasite / edited).read_bytes() == b"current"
+        assert not (datasite / deleted).exists()
+        assert (datasite / ordinary).read_bytes() == b"restore me"
+
+
+def test_owner_restart_preserves_shared_private_dataset(tmp_path, monkeypatch):
+    with simulated_collaboration(tmp_path, monkeypatch) as (bucket, region, roles, _):
+        login = enrolled_login(bucket, region, roles, tmp_path, monkeypatch)
+        path = tmp_path / "roster.json"
+        roster = json.loads(path.read_bytes())
+        enclave = next(m for m in roster["members"] if m["id"] == SCIENTIST)
+        del enclave["key_fingerprint"]
+        enclave["nitro_policy_sha256"] = POLICY
+        path.write_text(json.dumps(roster))
+        owner = login(OWNER)
+        private, mock = tmp_path / "private.txt", tmp_path / "mock.txt"
+        private.write_text("retained owner data")
+        mock.write_text("preview")
+        owner.create_dataset("input", mock, private)
+        with pytest.raises(SyftPeerNotReadyError):
+            owner.share_private_dataset("input", SCIENTIST)
+        owner.sync()
+        owner = login(OWNER)
+        owner.sync()
+        private_dir = owner.datasets.get("input").private_dir
+        assert (private_dir / "private.txt").read_bytes() == private.read_bytes()
+        with pytest.raises(SyftPeerNotReadyError):
+            owner.share_private_dataset("input", SCIENTIST)
 
 
 def test_private_share_retries_after_verified_guest_restart(tmp_path, monkeypatch):

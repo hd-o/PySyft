@@ -210,6 +210,32 @@ def test_two_owner_s3_job(tmp_path, monkeypatch, capfd):
         check_storage(operator.client("s3"), bucket, markers, expected)
 
 
+def verified_participant(trial, handle):
+    enrollment = trial["participants"][handle]
+    login = login_do if handle in trial["owners"] else login_ds
+    storage = S3ConnectionConfig(
+        region=trial["region"],
+        bucket=trial["bucket"],
+        profile=enrollment["profile"],
+        roster_path=enrollment["roster"],
+    )
+    client = login(handle, storage=storage, key_file=enrollment["key"], sync=False)
+    policy = NitroAppraisalPolicy.model_validate_json(
+        Path(enrollment["policy"]).read_bytes()
+    )
+    assert policy.expected_email == trial["guest"] and set(
+        policy.expected_data_owners
+    ) == set(trial["owners"])
+    result = client.attest_nitro_peer(
+        trial["guest"],
+        endpoint=trial["endpoint"],
+        policy=policy,
+        kms_profile=enrollment.get("kms_profile"),
+    )
+    assert result.verified_key_bundle and result.all_passed()
+    return client
+
+
 def test_live_nitro_job(tmp_path, monkeypatch):
     """Run against a disposable deployed runner with three real participant profiles."""
     config_path = os.environ.get("SYFT_NITRO_TRIAL")
@@ -225,28 +251,7 @@ def test_live_nitro_job(tmp_path, monkeypatch):
     owners = trial["owners"]
     clients = []
     for handle in [*owners, trial["researcher"]]:
-        enrollment = trial["participants"][handle]
-        login = login_do if handle in owners else login_ds
-        storage = S3ConnectionConfig(
-            region=trial["region"],
-            bucket=trial["bucket"],
-            profile=enrollment["profile"],
-            roster_path=enrollment["roster"],
-        )
-        client = login(handle, storage=storage, key_file=enrollment["key"], sync=False)
-        policy = NitroAppraisalPolicy.model_validate_json(
-            Path(enrollment["policy"]).read_bytes()
-        )
-        assert policy.expected_email == guest and set(
-            policy.expected_data_owners
-        ) == set(owners)
-        result = client.attest_nitro_peer(
-            guest,
-            endpoint=trial["endpoint"],
-            policy=policy,
-            kms_profile=enrollment.get("kms_profile"),
-        )
-        assert result.verified_key_bundle and result.all_passed()
+        client = verified_participant(trial, handle)
         client.add_peer(guest)
         clients.append(client)
     alice, bob, ds = clients
@@ -279,3 +284,12 @@ def test_live_nitro_job(tmp_path, monkeypatch):
     check_tampering(alice, ds)
     s3 = boto3.Session(region_name=trial["region"]).client("s3")
     check_storage(s3, trial["bucket"], markers, expected)
+
+    # A private share is deliberately absent from the owner's normal scan.
+    # Logging back in must preserve the source needed to provision a new guest.
+    for handle, marker in zip(owners, markers, strict=True):
+        owner = verified_participant(trial, handle)
+        owner.sync()
+        files = owner.datasets.get_private_dataset_files("input", protocol_version="0")
+        assert marker.encode() in files.values()
+        owner.share_private_dataset("input", guest)

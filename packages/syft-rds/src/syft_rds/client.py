@@ -1456,7 +1456,7 @@ class SyftRDSClient(BaseModel):
                 tag, protocol_version=protocol_version
             )
             events_message = self.sync_engine.datasite_owner_syncer.event_cache.create_events_for_files(
-                files
+                files, track_file_hashes=peering is None
             )
             if peering:
                 self.sync_engine.datasite_owner_syncer.queue_nitro_private_share(

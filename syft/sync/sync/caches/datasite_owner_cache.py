@@ -233,7 +233,9 @@ class DataSiteOwnerEventCache(BaseModelCallbackMixin):
             if is_normal_syncable_path(path, collections_path=collections_rel)
         }
 
-    def process_local_file_changes(self) -> FileChangeEventsMessage | None:
+    def process_local_file_changes(
+        self, owner_local_folders: tuple[Path, ...] = ()
+    ) -> FileChangeEventsMessage | None:
         new_events = []
 
         current_files = self.get_syncable_paths()
@@ -262,6 +264,13 @@ class DataSiteOwnerEventCache(BaseModelCallbackMixin):
         deleted_paths = cached_paths - current_paths
 
         for deleted_path in deleted_paths:
+            # Earlier S3 clients cached explicitly shared private files here.
+            # A normal scan never enumerates the contents of these folders.
+            if any(
+                Path(deleted_path).is_relative_to(root) for root in owner_local_folders
+            ):
+                del self.file_hashes[deleted_path]
+                continue
             timestamp = create_event_timestamp()
             deletion_event = FileChangeEvent(
                 id=uuid4(),
@@ -285,12 +294,13 @@ class DataSiteOwnerEventCache(BaseModelCallbackMixin):
             return None
 
     def create_events_for_files(
-        self, files: dict[Path, bytes]
+        self, files: dict[Path, bytes], *, track_file_hashes: bool = True
     ) -> FileChangeEventsMessage:
-        """Create FileChangeEvents for a set of files and update the hash cache.
+        """Create events for an explicit send.
 
         Args:
             files: dict mapping path_in_datasite to file content bytes.
+            track_file_hashes: Track these files for subsequent owner scans.
 
         Returns:
             FileChangeEventsMessage containing one event per file.
@@ -311,7 +321,8 @@ class DataSiteOwnerEventCache(BaseModelCallbackMixin):
                 is_deleted=False,
             )
             events.append(event)
-            self.file_hashes[path_in_datasite] = new_hash
+            if track_file_hashes:
+                self.file_hashes[path_in_datasite] = new_hash
         return FileChangeEventsMessage(events=events)
 
     def clear_cache(self):
