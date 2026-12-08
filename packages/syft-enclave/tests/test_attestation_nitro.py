@@ -1,13 +1,16 @@
 """Verify real COSE signatures on synthetic documents, without AWS hardware."""
 
 import base64
+import copy
 import json
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa, utils
@@ -244,6 +247,160 @@ def test_guest_commits_claims_and_owner_challenge(trial, monkeypatch):
     collect.assert_called_once_with(challenge, bytes.fromhex(claims_digest(claims)))
     assert evidence.metadata == {"claims": claims}
     assert base64.b64decode(evidence.body) == b"report"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["missing", "stale", "replayed", "debug", "measurement", "roster", "keys"],
+)
+def test_rejected_attestation_blocks_public_private_share(
+    trial, invalid, tmp_path, monkeypatch, private_dataset_dir
+):
+    """An earlier successful binding cannot authorize a share after any failed challenge."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    from syft.sync.connections.s3.config import S3ConnectionConfig, prepare_s3_identity
+    from syft.sync.peers.exceptions import SyftPeerNotReadyError
+    from syft_enclaves import login_do
+    from tests.aws.test_s3_collaboration import listed_objects, simulated_collaboration
+    from tests.aws.test_nitro_job import pair
+
+    document, signer, other_claims, policy, _, kms = trial
+    profiles = {EMAIL: "enclave", OWNERS[0]: "owner-a", OWNERS[1]: "owner-b"}
+    monkeypatch.setenv("PRE_SYNC", "false")
+    monkeypatch.setattr(
+        "syft.sync.syftbox_manager.get_jupyter_default_syftbox_folder",
+        lambda email: tmp_path / email,
+    )
+    with simulated_collaboration(tmp_path, monkeypatch, profiles) as (
+        bucket,
+        region,
+        roles,
+        operator,
+    ):
+        roster = tmp_path / "roster.json"
+        members = [
+            {
+                "id": EMAIL,
+                "provider": "aws",
+                **roles[EMAIL],
+                "nitro_policy_sha256": policy.sha256,
+            }
+        ]
+        for email in OWNERS:
+            members.append(
+                {
+                    "id": email,
+                    "provider": "aws",
+                    **roles[email],
+                    "key_fingerprint": prepare_s3_identity(email, tmp_path / email),
+                }
+            )
+        roster.write_text(json.dumps({"version": 1, "members": members}))
+
+        def storage(email):
+            return S3ConnectionConfig(
+                bucket=bucket,
+                region=region,
+                roster_path=roster,
+                profile=profiles[email],
+            )
+
+        owner = login_do(
+            OWNERS[0],
+            storage=storage(OWNERS[0]),
+            key_file=tmp_path / OWNERS[0],
+            sync=False,
+        )
+        guest = SyftEnclaveClient.for_enclave(
+            EMAIL, data_owners=list(OWNERS), storage=storage(EMAIL)
+        )
+        bundle = guest._rds.peer_manager.peer_store.get_public_bundle()
+        claims = build_claims(EMAIL, list(OWNERS), SYFT_VERSION, bundle)
+        # Mock only the HTTP peer and KMS. Peering, verifier, durable queues
+        # and all five S3 connections are the production implementations.
+        sdk = Mock()
+        sdk.Session.return_value.client.return_value = kms
+        monkeypatch.setattr("syft_enclaves.client.require", lambda *args, **kwargs: sdk)
+        reports = []
+        mode = "valid"
+
+        def report(url, *, params, **_):
+            response = requests.Response()
+            response.url = url
+            response.status_code = 503 if mode == "missing" else 200
+            response._content_consumed = True
+            if mode == "missing":
+                response._content = b""
+                return response
+            if mode == "replayed":
+                response._content = reports[-1]
+                return response
+            doc = copy.deepcopy(document)
+            committed = copy.deepcopy(claims)
+            doc["nonce"] = bytes.fromhex(params["nonce"])
+            if mode == "stale":
+                doc["timestamp"] -= (nitro.REPORT_MAX_AGE_SECONDS + 1) * 1000
+            elif mode == "debug":
+                doc["pcrs"][0] = bytes(48)
+            elif mode == "measurement":
+                doc["pcrs"][17] = b"m" * 48
+            elif mode == "roster":
+                committed["data_owners"] = [OWNERS[0]]
+            doc["user_data"] = bytes.fromhex(claims_digest(committed))
+            if mode == "keys":
+                # A different real bundle for the same handle, substituted
+                # outside the signed document's commitment.
+                committed["key_bundle"] = other_claims["key_bundle"]
+            envelope = signed_evidence(doc, signer, committed)
+            response._content = json.dumps(
+                {"evidence": envelope.to_version_field()}
+            ).encode()
+            reports.append(response._content)
+            return response
+
+        monkeypatch.setattr(nitro.requests, "get", report)
+
+        def attest():
+            return owner.attest_nitro_peer(
+                EMAIL, endpoint="https://synthetic.invalid", policy=policy
+            )
+
+        assert attest().verified_key_bundle == bundle
+        pair(owner, guest)
+        private, mock = tmp_path / "private.txt", tmp_path / "mock.txt"
+        private.write_bytes(os.urandom(32))
+        mock.write_text("shareable preview")
+        owner.create_dataset("guarded", mock, private, users=[])
+        s3 = operator.client("s3")
+
+        def mailbox():
+            objects = listed_objects(s3, bucket, f"pairs/{owner.email}/{guest.email}/")
+            return {key: etag for key, etag in objects.items() if "/messages/" in key}
+
+        before = mailbox()
+        mode = invalid
+        error = requests.HTTPError if invalid == "missing" else AttestationError
+        with pytest.raises(error):
+            attest()
+        assert mailbox() == before
+        with pytest.raises(SyftPeerNotReadyError):
+            owner.share_private_dataset("guarded", guest.email)
+        assert mailbox() == before
+        owner.sync()
+        assert mailbox() == before
+        assert (
+            private_dataset_dir(guest._rds.syftbox_folder, owner.email, "guarded")
+            is None
+        )
+        mode = "valid"
+        assert attest().verified_key_bundle == bundle
+        owner.sync()
+        assert set(mailbox()) - set(before)
+        guest.sync()
+        received = private_dataset_dir(
+            guest._rds.syftbox_folder, owner.email, "guarded"
+        )
+        assert (received / "private.txt").read_bytes() == private.read_bytes()
 
 
 def test_verified_roster_snapshot_drives_guest_login(tmp_path, monkeypatch):
