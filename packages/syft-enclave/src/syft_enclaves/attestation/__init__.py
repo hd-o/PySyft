@@ -36,6 +36,7 @@ from syft_enclaves.attestation.result import (
     AttestationResult,
     CheckResult,
 )
+from syft_enclaves.attestation.nitro import NitroAppraisalPolicy, verify_nitro_evidence
 from syft_enclaves.attestation.tinfoil import (
     TinfoilAppraisalPolicy,
     verify_tinfoil_evidence,
@@ -51,11 +52,13 @@ __all__ = [
     "AttestationKind",
     "AttestationResult",
     "CheckResult",
+    "NitroAppraisalPolicy",
     "TinfoilAppraisalPolicy",
     "confidential_space_evidence",
     "policy_for",
     "tinfoil_evidence",
     "verify_attestation_token",
     "verify_evidence",
+    "verify_nitro_evidence",
     "verify_tinfoil_evidence",
 ]

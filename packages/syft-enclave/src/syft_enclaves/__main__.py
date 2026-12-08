@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from syft_job.logging_config import defer_to_root_logging
 
 from syft_enclaves.client import SyftEnclaveClient
+from syft_enclaves.bootstrap import verified_nitro_storage
 from syft_enclaves.receipt.writer import ReceiptSettings
 from syft_enclaves.runner import EnclaveRunner
 from syft_enclaves.settings import EnclaveSettings
@@ -54,9 +55,12 @@ def main() -> None:
     )
 
     logger.info("Building SyftEnclaveClient...")
+    storage = verified_nitro_storage(settings) if settings.storage else None
     client = SyftEnclaveClient.for_enclave(
         email=settings.email,
-        token_path=settings.token_path,
+        token_path=None if storage else settings.token_path,
+        storage=storage,
+        workspace_root=settings.workspace_root,
         data_owners=settings.data_owners,
         persist_owner_state=settings.persist_owner_state,
     )

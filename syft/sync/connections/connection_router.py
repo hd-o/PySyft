@@ -132,9 +132,12 @@ class ConnectionRouter(BaseModel):
         self, peer: str, name: str, data: bytes, kind: MessageKind
     ) -> SendStatus:
         connection = self.connections.p2p_con
-        context = connection.message_context(self.peer_store.email, peer, kind, name)
-        encrypted = self.peer_store.encrypt_if_needed(peer, context + data)
-        return connection.send(peer, name, encrypted, kind)
+        with self.peer_store.publishing_to(peer):
+            context = connection.message_context(
+                self.peer_store.email, peer, kind, name
+            )
+            encrypted = self.peer_store.encrypt_if_needed(peer, context + data)
+            return connection.send(peer, name, encrypted, kind)
 
     def _decrypt_message(self, raw: RawMessage) -> bytes:
         data = self.peer_store.decrypt_and_verify_if_needed(raw.sender, raw.data)

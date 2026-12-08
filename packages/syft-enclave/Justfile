@@ -937,3 +937,58 @@ tinfoil-why:
     host=$(tinfoil container get {{tinfoil_container}} -o json | jq -r '.domain')
     echo "--- shim boot status (https://$host/health) ---"
     curl -sk --max-time 20 "https://$host/health" | jq '.' 2>/dev/null || echo "(no JSON — the workload may be serving instead)"
+
+# Install the AWS-signed ECS policy generator and add the directory to PATH.
+nitro-install-policy-tool directory:
+    ./aws/install-policy-tool.sh "{{directory}}"
+
+# Create the private registry for the pinned guest image.
+nitro-create-registry repository disposable="false":
+    terraform -chdir=aws/registry init -input=false
+    terraform -chdir=aws/registry apply -var='repository_name={{repository}}' -var='disposable={{disposable}}'
+
+# Check free-plan restrictions, regional quota and reference instance offerings.
+nitro-preflight:
+    ./aws/preflight.sh
+
+# Deploy one Nitro ECS task and its S3 collaboration.
+nitro-deploy vars: nitro-preflight
+    terraform -chdir=aws init -input=false
+    terraform -chdir=aws apply -var-file="$(realpath "{{vars}}")"
+
+# Print the task definition for review against the owners' approved inputs.
+nitro-task:
+    terraform -chdir=aws output -json task_definition
+
+# Reproduce PCR17 on the verifier's workstation.
+nitro-policy task:
+    python3 aws/policy.py --task "{{task}}"
+
+# Each participant provisions a signer verifier in its own trusted administration boundary.
+nitro-create-verifier name owner_role admin_arn task:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    measurement=$(python3 aws/policy.py --task "{{task}}")
+    aws cloudformation deploy --region us-east-1 --stack-name "{{name}}" --template-file aws/verifier-key.yaml --parameter-overrides OwnerRoleArn="{{owner_role}}" KeyAdministratorArn="{{admin_arn}}" PolicyPcr17="$measurement"
+    aws cloudformation describe-stacks --region us-east-1 --stack-name "{{name}}" --query 'Stacks[0].Outputs[?OutputKey==`KeyArn`].OutputValue | [0]' --output text
+
+# Challenge the guest using the active participant AWS profile.
+nitro-verify task endpoint key_arn kms_profile="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    if [[ -n "{{kms_profile}}" ]]; then args+=(--kms-profile "{{kms_profile}}"); fi
+    uv run --package syft-enclave --extra nitro python aws/verify.py "{{task}}" "{{endpoint}}" "{{key_arn}}" "${args[@]}"
+
+# Delete an owner's verifier stack and schedule its disposable key for deletion.
+nitro-delete-verifier name:
+    aws cloudformation delete-stack --region us-east-1 --stack-name "{{name}}"
+    aws cloudformation wait stack-delete-complete --region us-east-1 --stack-name "{{name}}"
+
+# Remove the runtime and its S3 collaboration.
+nitro-teardown vars:
+    terraform -chdir=aws destroy -var-file="$(realpath "{{vars}}")"
+
+# Remove the registry after ending the trial.
+nitro-delete-registry repository disposable="false":
+    terraform -chdir=aws/registry destroy -var='repository_name={{repository}}' -var='disposable={{disposable}}'

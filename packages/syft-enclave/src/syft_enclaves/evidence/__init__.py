@@ -18,6 +18,7 @@ from typing import Any, Optional, Protocol, runtime_checkable
 
 from syft_enclaves.attestation.envelope import AttestationEvidence, AttestationKind
 from syft_enclaves.evidence.confidential_space import ConfidentialSpaceProvider
+from syft_enclaves.evidence.nitro import NitroProvider
 from syft_enclaves.evidence.tinfoil import TinfoilProvider
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ class EvidenceProvider(Protocol):
 PROVIDERS: dict[str, type[EvidenceProvider]] = {
     AttestationKind.CONFIDENTIAL_SPACE.value: ConfidentialSpaceProvider,
     AttestationKind.TINFOIL.value: TinfoilProvider,
+    AttestationKind.NITRO.value: NitroProvider,
 }
 
 

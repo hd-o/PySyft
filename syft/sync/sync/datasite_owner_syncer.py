@@ -21,6 +21,7 @@ from syft.sync.checkpoints.checkpoint import (
 from syft.sync.checkpoints.rolling_state import RollingState
 from syft.sync.connections.base_connection import FileCollection
 from syft.sync.connections.connection_router import ConnectionRouter
+from syft.sync.connections.s3.peering import S3PeeringConnection
 from syft.sync.events.file_change_event import (
     FileChangeEvent,
     FileChangeEventsMessage,
@@ -307,6 +308,16 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
             if self.save_owner_state() and processed:
                 self.connection_router.mark_all_processed(processed)
             self.deliver_file_changes(peer_emails)
+            peering = self.connection_router.connections.peering_con
+            if isinstance(peering, S3PeeringConnection) and peering.nitro:
+                for peer in peer_emails:
+                    if peer in peering.nitro.policies:
+                        try:
+                            self.send_pending_private_shares(peer, peering)
+                        except SyftPeerNotReadyError as error:
+                            logger.info(
+                                "Private share for %s stays queued: %s", peer, error
+                            )
         finally:
             if self.persist_owner_state:
                 self._save_rolling_state()
@@ -898,6 +909,50 @@ class DatasiteOwnerSyncer(BaseModelCallbackMixin):
                 OutgoingMessage(recipient, file_change_events_message)
             )
         self._send_outbox_messages()
+
+    def queue_nitro_private_share(
+        self,
+        peer: str,
+        dataset: str,
+        message: FileChangeEventsMessage,
+        peering: S3PeeringConnection,
+    ) -> None:
+        """Retain the owner's exact private share locally until its attested upload succeeds."""
+        message_id = message.message_filepath.as_string()
+        context = self._private_share_context(peer, message_id, peering)
+        encrypted = self.connection_router.peer_store.encrypt_for_self(
+            context + message.as_compressed_data()
+        )
+        peering.nitro.save_share(peer, dataset, message_id, encrypted)
+        self.send_pending_private_shares(peer, peering)
+
+    @staticmethod
+    def _private_share_context(
+        peer: str, message_id: str, peering: S3PeeringConnection
+    ) -> bytes:
+        policy = peering.nitro.policies[peer]
+        return f"syft-nitro-share-v1\0{peering.storage.bucket}\0{peer}\0{policy}\0{message_id}\0".encode()
+
+    def send_pending_private_shares(
+        self, peer: str, peering: S3PeeringConnection
+    ) -> None:
+        """Retry under the normal message router and its current recipient-key policy."""
+        for message_id, encrypted in peering.nitro.pending_shares(peer):
+            context = self._private_share_context(peer, message_id, peering)
+            plaintext = (
+                self.connection_router.peer_store.decrypt_and_verify_for_self_if_needed(
+                    encrypted
+                )
+            )
+            if not plaintext.startswith(context):
+                raise ValueError(
+                    "Queued private share does not match its recipient or policy"
+                )
+            message = FileChangeEventsMessage.from_compressed_data(
+                plaintext[len(context) :]
+            )
+            self.connection_router.owner_write_event_messages_to_outbox(peer, message)
+            peering.nitro.finish_share(message_id)
 
     def _queue_for_owner_state(self, events_message: FileChangeEventsMessage) -> None:
         """Add ``events_message`` to the owner's persisted state, read back only

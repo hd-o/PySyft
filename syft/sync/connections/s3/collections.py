@@ -169,7 +169,6 @@ class S3CollectionsConnection(CollectionsConnection):
         manifest_bytes = self._get_decrypted(f"{self._owner_root}/manifests/{path}")
         manifest = _CollectionManifest.model_validate_json(manifest_bytes)
         for reader in dict.fromkeys(users):
-            root = self._pair_root(owner, reader)
             files = (
                 (
                     name,
@@ -179,7 +178,10 @@ class S3CollectionsConnection(CollectionsConnection):
                 )
                 for name in manifest.files
             )
-            self._grants.publish(reader, root, path, files)
+            with self._peers.publishing_to(reader):
+                self._grants.publish(
+                    reader, self._pair_root(owner, reader), path, files
+                )
 
     def _collections(self, root: str, prefix: str) -> Iterator[_Collection]:
         manifests = f"{root}/manifests/"
@@ -276,12 +278,22 @@ class S3CollectionsConnection(CollectionsConnection):
         self.validate_upload(_Collection.from_path(path).prefix)
         self._storage.delete(f"{self._owner_root}/any/{path}")
         for peer in self._storage.peers:
-            root = self._pair_root(self._storage.email, peer)
-            cutoff = self._grants.invalidate(root, path=path)
-            if cutoff:
-                self._grants.delete_files_before(root, cutoff, path)
+            for root in self._outgoing_collection_roots(peer):
+                cutoff = self._grants.invalidate(root, path=path)
+                if cutoff:
+                    self._grants.delete_files_before(root, cutoff, path)
         self._storage.delete(handle)
         self._storage.delete_prefix(f"{self._owner_root}/files/{path}/")
+
+    def _outgoing_collection_roots(self, peer: str) -> Iterator[str]:
+        """Include grants from retired boots even after their attestation expired."""
+        nitro = self._storage.nitro
+        if nitro and (nitro.own_boot or peer in nitro.policies):
+            pair = self._storage.pair(self._storage.email, peer)
+            for directory in self._storage.directories(f"{pair}/boots/"):
+                yield directory + "collections"
+        else:
+            yield self._pair_root(self._storage.email, peer)
 
     def delete(self, prefix: str, tag: str) -> None:
         """Remove all published layouts of the owner's named collection."""

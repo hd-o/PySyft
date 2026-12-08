@@ -2,11 +2,12 @@
 
 from pathlib import Path
 
+from syft.sync.connections.s3.config import Participant, S3ConnectionConfig
 from syft.sync.environments.environment import Environment
 from syft.sync.login import (
     _import_key_file,
     _init_client_login,
-    _resolve_login_params,
+    _resolve_storage_login,
 )
 from syft.sync.login_utils import handle_potential_version_mismatches_on_login
 from syft.sync.utils.syftbox_utils import check_env
@@ -17,7 +18,7 @@ from syft_enclaves.client import SyftEnclaveClient
 
 def _login(
     *,
-    email: str | None,
+    email: Participant | None,
     token_path: str | Path | None,
     sync: bool,
     load_peers: bool,
@@ -26,6 +27,7 @@ def _login(
     has_ds_role: bool,
     encryption: bool | None = None,
     key_file: str | Path | None = None,
+    storage: S3ConnectionConfig | None = None,
 ) -> SyftEnclaveClient:
     """Shared login for enclave-flow participants.
 
@@ -40,8 +42,10 @@ def _login(
     copied to that path before the client is built.
     """
     env = check_env()
-    email, token_path = _resolve_login_params(email, token_path)
-    repair_pending = handle_potential_version_mismatches_on_login(email, token_path)
+    email, token_path = _resolve_storage_login(email, token_path, storage)
+    repair_pending = storage is None and handle_potential_version_mismatches_on_login(
+        email, token_path
+    )
 
     if env == Environment.COLAB:
         config = SyftRDSClientConfig.for_colab(
@@ -51,6 +55,7 @@ def _login(
             encryption=encryption,
             skip_peer_on_patch_version_diff=skip_peer_on_patch_version_diff,
             freeze_private_datasets=True,
+            storage=storage,
         )
     else:
         config = SyftRDSClientConfig.for_jupyter(
@@ -61,6 +66,7 @@ def _login(
             encryption=encryption,
             skip_peer_on_patch_version_diff=skip_peer_on_patch_version_diff,
             freeze_private_datasets=True,
+            storage=storage,
         )
 
     _import_key_file(key_file, config.sync.syftbox_folder, email)
@@ -79,13 +85,15 @@ def _login(
 
 
 def login_do(
-    email: str | None = None,
+    email: Participant | None = None,
     token_path: str | Path | None = None,
     sync: bool = True,
     load_peers: bool = True,
     skip_peer_on_patch_version_diff: bool | None = None,
     encryption: bool | None = None,
     key_file: str | Path | None = None,
+    *,
+    storage: S3ConnectionConfig | None = None,
 ) -> SyftEnclaveClient:
     """Log in a data owner for an enclave computation.
 
@@ -107,17 +115,20 @@ def login_do(
         has_ds_role=True,
         encryption=encryption,
         key_file=key_file,
+        storage=storage,
     )
 
 
 def login_ds(
-    email: str | None = None,
+    email: Participant | None = None,
     token_path: str | Path | None = None,
     sync: bool = True,
     load_peers: bool = True,
     skip_peer_on_patch_version_diff: bool | None = None,
     encryption: bool | None = None,
     key_file: str | Path | None = None,
+    *,
+    storage: S3ConnectionConfig | None = None,
 ) -> SyftEnclaveClient:
     """Log in a data scientist for an enclave computation.
 
@@ -139,4 +150,5 @@ def login_ds(
         has_ds_role=True,
         encryption=encryption,
         key_file=key_file,
+        storage=storage,
     )

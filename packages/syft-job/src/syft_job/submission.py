@@ -60,7 +60,7 @@ OWNER_RECORD_FILENAME = "owner_record.json"
 
 
 class InvalidSubmissionError(ValueError):
-    """The submission holds a symlink, or not the expected entries."""
+    """The submission has invalid files or cannot run on the chosen runtime."""
 
 
 class OwnerJobRecord(BaseModel):

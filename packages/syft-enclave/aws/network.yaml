@@ -1,0 +1,112 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private task subnet and allowlisted endpoint for signed Nitro evidence.
+Parameters:
+  Vpc: { Type: 'AWS::EC2::VPC::Id' }
+  PublicSubnets: { Type: 'List<AWS::EC2::Subnet::Id>' }
+  AvailabilityZone: { Type: 'AWS::EC2::AvailabilityZone::Name' }
+  PrivateCidr: { Type: String }
+  FirstVerifierCidr: { Type: String }
+Resources:
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: { Ref: Vpc }
+      CidrBlock: { Ref: PrivateCidr }
+      AvailabilityZone: { Ref: AvailabilityZone }
+  Address:
+    Type: AWS::EC2::EIP
+    Properties: { Domain: vpc }
+  Nat:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: { Fn::GetAtt: [Address, AllocationId] }
+      SubnetId: { Fn::Select: [0, { Ref: PublicSubnets }] }
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: { Ref: Vpc } }
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: { Ref: Routes }
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: { Ref: Nat }
+  RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      { RouteTableId: { Ref: Routes }, SubnetId: { Ref: PrivateSubnet } }
+  LoadBalancerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Enrolled verifier CIDRs
+      VpcId: { Ref: Vpc }
+      SecurityGroupIngress:
+        - {
+            IpProtocol: tcp,
+            FromPort: 80,
+            ToPort: 80,
+            CidrIp: { Ref: FirstVerifierCidr },
+          }
+      SecurityGroupEgress:
+        - {
+            IpProtocol: tcp,
+            FromPort: 8080,
+            ToPort: 8080,
+            CidrIp: { Ref: PrivateCidr },
+          }
+  TaskGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Guest attestation HTTP from load balancer and AWS HTTPS egress
+      VpcId: { Ref: Vpc }
+      SecurityGroupIngress:
+        - {
+            IpProtocol: tcp,
+            FromPort: 8080,
+            ToPort: 8080,
+            SourceSecurityGroupId: { Ref: LoadBalancerGroup },
+          }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      SecurityGroups: [{ Ref: LoadBalancerGroup }]
+      Subnets: { Ref: PublicSubnets }
+  Target:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      VpcId: { Ref: Vpc }
+      HealthCheckPath: /health
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '5' }
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: { Ref: LoadBalancer }
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: { StatusCode: '404', ContentType: text/plain }
+  Attestation:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: { Ref: Listener }
+      Priority: 1
+      Actions: [{ Type: forward, TargetGroupArn: { Ref: Target } }]
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig: { Values: [GET] }
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/attestation, /health] }
+Outputs:
+  Endpoint: { Value: { Fn::Sub: 'http://${LoadBalancer.DNSName}' } }
+  Subnet: { Value: { Ref: PrivateSubnet } }
+  Target: { Value: { Ref: Target } }
+  TaskGroup: { Value: { Ref: TaskGroup } }
+  LoadBalancerGroup: { Value: { Ref: LoadBalancerGroup } }

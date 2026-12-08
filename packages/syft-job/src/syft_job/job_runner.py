@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Set
@@ -184,6 +185,7 @@ class SyftJobRunner:
         self.config = config
         self.poll_interval = poll_interval
         self.api_resolver = api_resolver
+        self.validate_run_dir: Callable[[Path], None] | None = None
         self.policy_runner = PolicyRunner()
         self.manager = JobStorage(config=config)
         self.known_jobs: Set[JobRef] = set()
@@ -519,12 +521,17 @@ class SyftJobRunner:
         if run_dir is None:
             return False
         try:
+            if self.validate_run_dir is not None:
+                self.validate_run_dir(run_dir)
             resolved, policies = self._load_policies(ref)
             if resolved:
                 self._add_approved(ref, run_permissions or {})
                 self._run_approved_job(
                     ref, run_dir, stream_output, timeout, policies, approved_peers
                 )
+        except InvalidSubmissionError as error:
+            self._fail_job(ref, str(error))
+            return False
         finally:
             _remove_run_dir(run_dir)
         return resolved

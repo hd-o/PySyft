@@ -51,6 +51,8 @@ class S3P2PConnection(P2PConnection):
     def send(
         self, peer: str, msg_id: str, data: bytes, kind: MessageKind
     ) -> SendStatus:
+        if self.storage.nitro:
+            self.storage.nitro.check_publication(peer)
         self.storage.put_once(
             self._message_key(self.storage.email, peer, kind, msg_id), data
         )

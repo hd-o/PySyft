@@ -6,6 +6,7 @@ import logging
 import os
 import time
 from collections import defaultdict
+from hashlib import file_digest
 from pathlib import Path
 from typing import Any, Callable, Optional
 from uuid import uuid4
@@ -28,6 +29,7 @@ from syft.sync.utils.pre_submit_scan import run_pre_submit_check
 from syft.sync.version.peer_manager import CompatAction
 from syft_job.client import JobClient
 from syft_job.job import JobInfo
+from syft_job.submission import submission_hash, validate_submission
 from syft_job.job_runner import SyftJobRunner
 from syft_job.read_permissions import ReadPermissions, warn_if_submitter_not_named
 from syft_datasets.dataset_manager import SHARE_WITH_ANY, SyftDatasetManager
@@ -509,12 +511,65 @@ class SyftRDSClient(BaseModel):
         )
         if share_files:
             warn_if_submitter_not_named(share_files, self.email)
-        self.sync_engine.push_job_files(job_dir)
+        self.push_job_submission(job_dir)
 
         print("\n✅ Job submitted successfully!")
         print("   Status : inbox (waiting for DO to review)")
         print(f"\n⏳ Next step: wait for {user} to approve and run it.")
         print("   Check progress with: client.jobs")
+
+    def push_job_submission(self, job_dir: Path) -> None:
+        """Push a job and retain its exact digest for explicit Nitro reprovisioning."""
+        relative = job_dir.relative_to(self.syftbox_folder)
+        peer = relative.parts[0]
+        peering = self.peer_manager.authenticated_peering
+        if peering and peering.nitro and peer in peering.nitro.policies:
+
+            def file_digests():
+                for path in job_dir.rglob("*"):
+                    if path.is_file():
+                        with path.open("rb") as handle:
+                            yield (
+                                str(path.relative_to(self.syftbox_folder)),
+                                file_digest(handle, "sha256").hexdigest(),
+                            )
+
+            peering.nitro.record_submission(
+                str(relative), submission_hash(job_dir), file_digests()
+            )
+        self.sync_engine.push_job_files(job_dir)
+
+    def reprovision_pending_job(self, job: JobInfo) -> None:
+        """Resend this researcher's unchanged, pending submission to a replacement guest.
+
+        Both owners review it again on the new guest. Completed and running jobs
+        cannot be reprovisioned.
+        """
+        peering = self.peer_manager.authenticated_peering
+        peer = job.datasite_owner_email
+        if not peering or not peering.nitro or peer not in peering.nitro.policies:
+            raise ValueError("Reprovisioning requires a locally enrolled Nitro peer")
+        with self.sync_engine.sync_file_lock(), peering.nitro.publishing_to(peer):
+            job_dir = job.job_submission_path
+            relative = job_dir.relative_to(self.syftbox_folder)
+            if job.submitted_by != self.email or relative.parts[0] != peer:
+                raise ValueError(
+                    "Only the original researcher can reprovision this job"
+                )
+            current = next(
+                (j for j in self.job_client.jobs if j.job_submission_path == job_dir),
+                None,
+            )
+            if not current or current.status not in {"received", "pending"}:
+                raise ValueError("Only a pending submission can be reprovisioned")
+            valid, reason = validate_submission(job_dir)
+            if not valid:
+                raise ValueError(reason)
+            digest = submission_hash(job_dir)
+            boot = peering.nitro.boot(peer)
+            if peering.nitro.submitted_on_boot(str(relative), digest, boot):
+                raise ValueError("Job already submitted to this Nitro boot")
+            self.sync_engine.push_job_files(job_dir)
 
     @property
     def api(self) -> ApiCollection:
@@ -1053,6 +1108,13 @@ class SyftRDSClient(BaseModel):
             datasite=datasite,
             require_confirmation=require_confirmation,
         )
+        peering = self.peer_manager.authenticated_peering
+        if peering and peering.nitro:
+            refs = self.dataset_manager.storage.iter_dataset_refs_all_protocols(
+                self.email
+            )
+            if not any(ref.name == name for ref in refs):
+                peering.nitro.cancel_dataset_shares(name)
         # Delete collection folders from Google Drive so DS peers
         # pick up the deletion on their next sync.
         try:
@@ -1373,11 +1435,22 @@ class SyftRDSClient(BaseModel):
         at or below its negotiated dataset protocol, materialized first when
         no copy qualifies. An enclave without a known schema is assumed to run
         the current protocol, the same policy as jobs.
+
+        On S3 the enclave must have a locally enrolled Nitro policy. When its
+        attestation or peering is pending, raises SyftPeerNotReadyError. The
+        encrypted share stays on this endpoint and sync retries it.
         """
         if not self.has_do_role:
             raise ValueError("Only data owners can share private datasets")
 
         with self.sync_engine.sync_file_lock():
+            peering = self.peer_manager.authenticated_peering
+            if peering and (
+                peering.nitro is None or enclave_email not in peering.nitro.policies
+            ):
+                raise ValueError(
+                    "Private sharing on S3 requires a locally enrolled Nitro enclave"
+                )
             protocol_version = self._private_share_protocol_version(tag, enclave_email)
             files = self.dataset_manager.get_private_dataset_files(
                 tag, protocol_version=protocol_version
@@ -1385,6 +1458,11 @@ class SyftRDSClient(BaseModel):
             events_message = self.sync_engine.datasite_owner_syncer.event_cache.create_events_for_files(
                 files
             )
+            if peering:
+                self.sync_engine.datasite_owner_syncer.queue_nitro_private_share(
+                    enclave_email, tag, events_message, peering
+                )
+                return
             self.sync_engine.datasite_owner_syncer.process_events_for_own_state_and_peers(
                 recipients=[enclave_email],
                 file_change_events_message=events_message,

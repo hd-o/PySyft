@@ -15,6 +15,7 @@ from syft_enclaves.attestation.confidential_space import (
 )
 from syft_enclaves.attestation.result import AttestationResult
 from syft_enclaves.attestation.envelope import AttestationEvidence, AttestationKind
+from syft_enclaves.attestation.nitro import NitroAppraisalPolicy, verify_nitro_evidence
 
 Policy = Union[AppraisalPolicy, "object"]
 
@@ -23,6 +24,7 @@ Policy = Union[AppraisalPolicy, "object"]
 _POLICY_CLASS_NAMES = {
     AttestationKind.CONFIDENTIAL_SPACE: "AppraisalPolicy",
     AttestationKind.TINFOIL: "TinfoilAppraisalPolicy",
+    AttestationKind.NITRO: "NitroAppraisalPolicy",
 }
 
 
@@ -30,6 +32,9 @@ def verify_evidence(
     evidence: AttestationEvidence,
     policy: Optional[Policy] = None,
     verbose: bool = True,
+    *,
+    challenge: bytes | None = None,
+    kms_client: object | None = None,
 ) -> AttestationResult:
     """Appraise *evidence* with the verifier for its kind."""
     if evidence.kind is AttestationKind.CONFIDENTIAL_SPACE:
@@ -52,6 +57,18 @@ def verify_evidence(
         _require_policy_type(evidence.kind, policy, TinfoilAppraisalPolicy)
         return verify_tinfoil_evidence(evidence, policy=policy, verbose=verbose)
 
+    if evidence.kind is AttestationKind.NITRO:
+        if (
+            not isinstance(policy, NitroAppraisalPolicy)
+            or challenge is None
+            or kms_client is None
+        ):
+            raise ValueError(
+                "Nitro appraisal requires a local policy, an owner challenge and its KMS client"
+            )
+        return verify_nitro_evidence(
+            evidence, policy=policy, challenge=challenge, kms_client=kms_client
+        )
     raise ValueError(f"No verifier for attestation kind {evidence.kind!r}")
 
 
@@ -59,6 +76,8 @@ def policy_for(kind: AttestationKind, **kwargs) -> Policy:
     """Build the appraisal policy class that *kind*'s verifier expects."""
     if kind is AttestationKind.CONFIDENTIAL_SPACE:
         return AppraisalPolicy(**kwargs)
+    if kind is AttestationKind.NITRO:
+        return NitroAppraisalPolicy(**kwargs)
     if kind is AttestationKind.TINFOIL:
         from syft_enclaves.attestation.tinfoil import TinfoilAppraisalPolicy
 

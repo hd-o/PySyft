@@ -64,7 +64,15 @@ test-unit-fast:
 
 # S3 contracts and the public researcher/owner job against simulated AWS.
 test-aws:
-    uv run --locked --extra aws --group aws-test pytest -n auto tests/unit/test_s3_*.py tests/aws --deselect 'tests/aws/test_s3_collaboration.py::test_s3_job_and_cold_restart[live]'
+    uv run --locked --extra aws --group aws-test pytest -n auto tests/unit/test_s3_*.py tests/aws --deselect 'tests/aws/test_s3_collaboration.py::test_s3_job_and_cold_restart[live]' --deselect tests/aws/test_nitro_job.py::test_live_nitro_job
+
+# Nitro verification, private delivery, and two-owner jobs without cloud resources.
+test-nitro:
+    #!/bin/bash
+    uv run --locked --all-packages --extra nitro --group aws-test pytest -n auto \
+      tests/aws/test_nitro*.py packages/syft-enclave/tests/test_attestation_nitro.py \
+      packages/syft-enclave/tests/test_nitro_jobs.py \
+      --deselect tests/aws/test_nitro_job.py::test_live_nitro_job
 
 test-integration-mock-mode:
     #!/bin/bash

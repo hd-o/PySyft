@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, Self
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from syft.sync.connections.s3.config import S3ConnectionConfig
 
 
 class AttestationSettings(BaseSettings):
@@ -24,15 +25,15 @@ class AttestationSettings(BaseSettings):
         frozen=True,
     )
 
-    attestation_provider: Literal["auto", "confidential_space", "tinfoil", "none"] = (
-        Field(
-            default="auto",
-            description=(
-                "Which deployment target to collect attestation evidence from. "
-                "'auto' probes each provider's marker path; 'none' disables "
-                "attestation entirely (local development)."
-            ),
-        )
+    attestation_provider: Literal[
+        "auto", "confidential_space", "tinfoil", "nitro", "none"
+    ] = Field(
+        default="auto",
+        description=(
+            "Which deployment target to collect attestation evidence from. "
+            "'auto' probes each provider's marker path; 'none' disables "
+            "attestation entirely (local development)."
+        ),
     )
     tinfoil_repo: Optional[str] = Field(
         default=None,
@@ -87,6 +88,22 @@ class EnclaveSettings(AttestationSettings):
 
     email: str = Field(
         description="Email address of the enclave datasite. Required.",
+    )
+    storage: S3ConnectionConfig | None = Field(
+        default=None, description="S3 transport for a Nitro deployment."
+    )
+    roster_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Digest of the guest roster pinned by the task policy.",
+    )
+    roster_content: str | None = Field(
+        default=None,
+        description="Exact guest roster JSON. When absent, read storage.roster_path.",
+    )
+    workspace_root: Path | None = Field(
+        default=None,
+        description="Private workspace directory created for this guest boot.",
     )
     # NoDecode: keep pydantic-settings from JSON-parsing the env value so the
     # validator below can split the comma-separated string itself.
@@ -164,3 +181,25 @@ class EnclaveSettings(AttestationSettings):
             "enclave (fresh_state=false)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _check_nitro_settings(self) -> Self:
+        if self.storage is None and self.attestation_provider != "nitro":
+            return self
+        if self.storage is None or self.attestation_provider != "nitro":
+            raise ValueError(
+                "Nitro deployments require both S3 storage and the Nitro attestation provider"
+            )
+        if not self.require_tee or not self.fresh_state or self.persist_owner_state:
+            raise ValueError(
+                "Nitro requires production TEE checks and fresh guest state"
+            )
+        if (
+            not self.roster_sha256
+            or not self.data_owners
+            or len(self.data_owners) != len(set(self.data_owners))
+        ):
+            raise ValueError(
+                "Nitro requires a measured S3 roster and distinct approvers"
+            )
+        return self

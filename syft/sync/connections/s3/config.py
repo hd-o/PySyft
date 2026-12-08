@@ -42,7 +42,14 @@ class AWSBinding(BaseModel):
 
 class AWSMember(AWSBinding):
     role_id: str = Field(min_length=1, pattern="^[a-zA-Z0-9]+$")
-    key_fingerprint: str = Field(pattern="^[0-9a-f]{64}$")
+    key_fingerprint: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    nitro_policy_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _require_key_or_nitro_policy(self) -> Self:
+        if bool(self.key_fingerprint) == bool(self.nitro_policy_sha256):
+            raise ValueError("Enroll exactly one Syft key or Nitro appraisal policy")
+        return self
 
     def verify_caller(self, caller: dict) -> None:
         """Match an STS assumed-role session to its provisioned IAM identity."""
@@ -70,8 +77,8 @@ class S3Roster(BaseModel):
         aws_members = [
             member for member in self.members if isinstance(member, AWSMember)
         ]
-        fingerprints = {member.key_fingerprint for member in aws_members}
-        if len(fingerprints) != len(aws_members):
+        fingerprints = [m.key_fingerprint for m in aws_members if m.key_fingerprint]
+        if len(fingerprints) != len(set(fingerprints)):
             raise ValueError("Each AWS participant must have its own identity key")
         aws_roles = [member.role_arn for member in aws_members]
         if len(set(bindings)) != len(bindings) or len(set(aws_roles)) != len(aws_roles):

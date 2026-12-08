@@ -10,6 +10,7 @@ Enclave support for syft, enabling secure computation in Trusted Execution Envir
 - [API](./docs/api.md)
 - [Confidential Spaces Deployment (Terraform)](./docs/terraform_cs.md)
 - [Tinfoil Deployment](./docs/tinfoil_deployment.md)
+- [AWS Nitro Sandbox deployment trial](./aws/README.md)
 - [Tinfoil Troubleshooting](./docs/tinfoil_troubleshooting.md)
 
 ## Prerequisites

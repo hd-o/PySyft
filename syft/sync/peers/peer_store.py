@@ -8,6 +8,7 @@ import base64
 import os
 import tempfile
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -150,6 +151,9 @@ class PeerStore(BaseModel):
     )
 
     _authenticated_bundle: Callable[[str], dict | None] | None = PrivateAttr(
+        default=None
+    )
+    _publication_guard: Callable[[str], AbstractContextManager] | None = PrivateAttr(
         default=None
     )
 
@@ -309,6 +313,17 @@ class PeerStore(BaseModel):
     ) -> None:
         """Check transport approval when selecting a peer key."""
         self._authenticated_bundle = read_bundle
+
+    def use_publication_guard(
+        self, guard: Callable[[str], AbstractContextManager]
+    ) -> None:
+        """Bind preparation and publication of an encrypted message to one recipient boot."""
+        self._publication_guard = guard
+
+    def publishing_to(self, peer: str) -> AbstractContextManager:
+        return (
+            self._publication_guard(peer) if self._publication_guard else nullcontext()
+        )
 
     def replace_authenticated_peers(self, peers: list[Peer]) -> None:
         """Replace an authenticated snapshot, dropping revoked keys."""

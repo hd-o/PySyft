@@ -269,6 +269,7 @@ class SyftboxManagerConfig(BaseModel):
         force_ignore_peer_version: bool = False,
         collection_specs: list["CollectionSyncSpec"] | None = None,
         storage: S3ConnectionConfig | None = None,
+        workspace_root: Path | None = None,
     ):
         if not has_ds_role and not has_do_role:
             raise ValueError("At least one of has_ds_role or has_do_role must be True")
@@ -281,6 +282,8 @@ class SyftboxManagerConfig(BaseModel):
 
         email = lowercase_email(email)
         syftbox_folder = get_jupyter_default_syftbox_folder(email)
+        if workspace_root is not None:
+            syftbox_folder = workspace_root / syftbox_folder.name
         if storage is not None:
             if encryption is False:
                 raise ValueError("Application encryption is required for S3 storage")

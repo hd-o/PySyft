@@ -175,3 +175,38 @@ def test_for_enclave_watcher_state_independent_of_owner_state(monkeypatch):
     watcher_syncer_config = config.sync.datasite_watcher_syncer_config
     assert watcher_syncer_config.datasite_watcher_cache_config.persist_watcher_state
     assert config.sync.datasite_owner_syncer_config.persist_owner_state is False
+
+
+def test_each_nitro_launch_gets_distinct_scratch_and_keys(tmp_path, monkeypatch):
+    from syft.sync.connections.s3.config import S3ConnectionConfig
+    from syft.sync.peers.peer_store import PeerStore
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "same-home")
+    monkeypatch.setattr(
+        SyftEnclaveClient,
+        "from_config",
+        classmethod(lambda cls, config, data_owners=None: config),
+    )
+    storage = S3ConnectionConfig(
+        region="us-east-1", bucket="a-test-bucket", roster_path=tmp_path / "roster"
+    )
+    roots = [tmp_path / "boot1", tmp_path / "boot2"]
+    bundles = []
+    for root in roots:
+        config = SyftEnclaveClient.for_enclave(
+            "enclave@example.org", storage=storage, workspace_root=root
+        )
+        path = config.sync.peer_manager_config.crypto_keys_path
+        assert path.is_relative_to(root)
+        assert config.dataset.syftbox_folder.is_relative_to(root)
+        assert config.job.syftbox_folder.is_relative_to(root)
+        bundles.append(
+            PeerStore.create(
+                email="enclave@example.org", keys_path=path
+            ).get_public_bundle()
+        )
+    assert bundles[0] != bundles[1]
+    with pytest.raises(ValueError, match="fresh keys"):
+        SyftEnclaveClient.for_enclave(
+            "enclave@example.org", storage=storage, workspace_root=roots[0]
+        )
