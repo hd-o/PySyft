@@ -1,20 +1,34 @@
 # Trial an AWS Nitro Sandbox with PySyft
 
-This candidate deployment runs one ECS Managed Instances confidential task in
+This reference deployment runs one ECS Managed Instances confidential task in
 `us-east-1`. One researcher submits an ordinary Python job to the enclave.
 Two data owners independently attest its keys and approve the exact code. S3
 carries encrypted messages between the four scoped IAM roles.
 
-**ECS passed the hardware selection trial on December 8, 2026.** On a
-real `m7i.2xlarge`, both owner clients independently verified the signed
-production-mode measurements, fresh nonce, guest keys, owner roster, and
-rotating ECS signer of a synthetic task. The initial Free-plan account
-could not launch the parent instance. The successful trial used another
-authorized account.
-On the production PySyft image, both owners verified the same guest keys on
-separate challenges. The researcher received the correct digest after both
-owners approved. Only the named log reader received the synthetic private
-log. Run `just test-nitro` at the repository root for the offline checks.
+**ECS passed the hardware trials on December 8, 2026.** On a real
+`m7i.2xlarge`, two owner clients independently verified the signed
+measurements, fresh challenges, guest keys, owner roster, and ECS signer.
+The production guest ran an ordinary Python job with dependencies from the
+image. The researcher received the expected digest after both approvals.
+Only the named log reader received the synthetic private log.
+
+A second operator built commit `79756a8322` from a clean checkout and
+verified all 89 wheels against the lock and workspace sources. The operator
+stopped the guest after one approval. Both owners verified fresh keys under
+the same task policy. The owner's client refused the old review, and the
+researcher's client refused an edited submission. The replacement recovered
+the queued private data and completed the original job after both owners
+approved it again. Each owner retained their input after logging
+back in. The full hardware restart test passed in 558 seconds. The trial
+used separate participant roles and keys on one operator host.
+
+The operator found neither private input nor the protected output digest
+in the second trial's S3 scan or its 297 reassembled participant TCP
+streams. The streams included the expected public health responses.
+The first trial also checked both private markers against the EC2 console,
+decoded host logs, and 1.99 GB of changed host disk blocks and their
+neighbors. The markers were absent from those surfaces. Run
+`just test-nitro` at the repository root for the offline checks.
 
 ## Prepare the trial
 
@@ -27,7 +41,10 @@ a private task subnet, a NAT gateway, and an allowlisted load balancer.
 The December 2026 regional EC2 and ECS rates totaled about $0.45 per
 node-hour. Four hours on one host costs about $1.81 for compute. Also budget
 for NAT, the load balancer, public IPv4 addresses, EBS, ECR, S3, and KMS.
-Include idle time through teardown. Price both runs before starting.
+Include idle time through teardown. The second trial used one parent for
+about 15 minutes. The operator estimated $0.22–$0.31 for that deployment
+through teardown, with final billing pending. Both Terraform states were
+empty after teardown. Price both runs before starting.
 [AWS pricing](https://aws.amazon.com/ecs/managed-instances/pricing/)
 
 Install Python 3.12, uv, just, Terraform 1.5 or later, AWS CLI v2, Docker
